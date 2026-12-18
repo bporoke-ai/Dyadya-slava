@@ -23,6 +23,7 @@ import stations
 import brversion
 import cbt2_transfer
 from chatmatch import is_allowed_autotext
+from local_waves import LocalWaveQueue
 from resources import MIB, memory_budget, launch_headroom
 from proxy_check import configured_test
 import free_proxies
@@ -162,6 +163,12 @@ def batch_summary(data):
     in_world = sum(world_evidence(item) for item in snapshots)
     pending_raw = data.get("batch_pending_count")
     in_queue = pending_raw if type(pending_raw) is int else max(0, total - attempted)
+    local_queue = ""
+    if "batch_waiting_waves" in data and not data.get("stop_launch"):
+        local_queue = (
+            f"Подготовлено партий в локальной очереди: "
+            f"{data['batch_waiting_waves']}/{LocalWaveQueue.MAX_WAITING}\n"
+        )
     dead_count = sum(
         1
         for entry in entries.values()
@@ -175,6 +182,7 @@ def batch_summary(data):
         f"Регистрация отправлена, ждём игровые данные: {sum(item.get('state') == 'submitted' and not world_evidence(item) for item in snapshots)}\n"
         f"Ожидают соединения: {states.count('connecting')}\n"
         f"В очереди: {in_queue}\n"
+        f"{local_queue}"
         f"Не работают: {dead_count}"
     )
 
@@ -2603,7 +2611,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                 publish_busy = False
 
     try:
-        pending = list(accounts)
+        pending = LocalWaveQueue(accounts, concurrency) if concurrency > 1 else list(accounts)
         number = 0
         shared["batch_pending_count"] = len(pending)
         shared["batch_connecting_count"] = 0
@@ -2614,6 +2622,12 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
             fatal_stop_header = None
             queue_done_published = False
             wave_index = 0
+            loop = asyncio.get_running_loop()
+            shared["batch_waiting_waves"] = 0
+
+            def _stage_local_wave(now):
+                pending.stage(now)
+                shared["batch_waiting_waves"] = pending.waiting
 
             def _scan_dropped_entered_bots() -> int:
                 nonlocal queue_done_published
@@ -2715,6 +2729,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                     deadline = loop.time() + rakbot.SERVER_ENTRY_TIMEOUT_SEC
                     auth_since = None
                     while not shared["stop_launch"] and process.poll() is None:
+                        _stage_local_wave(loop.time())
                         await publish(
                             f"🚀 Партия #{wave_no} ({wave_stats['entered']}/{wave_total} зашли 100%, ждём {len(active_connects)}): "
                             + ", ".join(f"#{n} {nk}" for n, nk in sorted(active_connects.items())),
@@ -2798,9 +2813,23 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                     break
 
                 if pending:
-                    wave_batch = []
-                    while pending and len(wave_batch) < concurrency:
-                        wave_batch.append(pending.pop(0))
+                    # Only the local FIFO can advance while the current wave is busy.
+                    # The single consumer still waits for every worker in that wave.
+                    while not shared["stop_launch"]:
+                        now = loop.time()
+                        _stage_local_wave(now)
+                        wave_batch = pending.take(now)
+                        if wave_batch is not None:
+                            shared["batch_waiting_waves"] = pending.waiting
+                            break
+                        remaining = pending.delay(now)
+                        await publish(
+                            f"⏳ До следующей партии не менее {math.ceil(remaining)} сек.",
+                            force=False,
+                        )
+                        await asyncio.sleep(min(0.25, remaining))
+                    if shared["stop_launch"]:
+                        break
                     wave_index += 1
                     shared["batch_pending_count"] = len(pending)
                     shared["batch_queue_settled"] = False
@@ -2811,7 +2840,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                         )
                         for idx, item_head in enumerate(wave_batch)
                     ]
-                    # Strictly wait until ALL bots in this wave of 5 enter 100% (or finish) before launching next wave!
+                    # Locally queued waves never create additional connection workers.
                     await asyncio.gather(*wave_tasks, return_exceptions=True)
 
                     if shared["stop_launch"] or fatal_stop_header is not None:
@@ -2827,18 +2856,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                             CBT2_WAVE_MAX_BACKOFF_SEC,
                             CBT2_WAVE_COOLDOWN_SEC + (drops * 1.5 if drops > 0 else 0.0),
                         )
-                        cd_deadline = asyncio.get_running_loop().time() + cooldown
-                        cd_reason = (
-                            f"⏳ Анти-флуд пауза {cooldown:.1f} сек. после партии #{wave_index} (переподключений: {drops})…"
-                            if drops > 0
-                            else f"⏳ Пауза {cooldown:.1f} сек. после партии #{wave_index} ({wave_stats['entered']}/{len(wave_batch)} зашли 100%)…"
-                        )
-                        await publish(cd_reason, force=False)
-                        while not shared["stop_launch"]:
-                            rem = cd_deadline - asyncio.get_running_loop().time()
-                            if rem <= 0:
-                                break
-                            await asyncio.sleep(min(0.25, rem))
+                        pending.defer_until(loop.time() + cooldown)
                     continue
 
                 shared["batch_pending_count"] = 0
@@ -3005,6 +3023,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
         logging.getLogger(__name__).error("Batch launch failed: %s", type(exc).__name__)
         await publish("Ошибка очереди запуска")
     finally:
+        shared.pop("batch_waiting_waves", None)
         shared["batch_pending_count"] = 0
         shared["batch_connecting_count"] = 0
         shared["batch_queue_settled"] = True
