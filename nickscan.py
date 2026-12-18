@@ -1127,7 +1127,7 @@ def run(profile_path, mode, engine, *, stop_event=None, proxy_override=None,
             if not (bot.session.is_reconnecting() or bot.session.is_handshake_recovery_pending()):
                 report(network_failure or "connect_failed", force=True)
                 return 2
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + rakbot.SERVER_ENTRY_TIMEOUT_SEC
             while not is_stopping() and not bot.api.is_connected() and time.monotonic() < deadline:
                 report("connecting")
                 sleep_poll(POLL)

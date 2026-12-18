@@ -1105,34 +1105,23 @@ class CBT2ProtocolAndUnitTests(unittest.TestCase):
         self.assertEqual(len(ident1["appmetrica_device_id"]), 19)
         self.assertEqual(uuid.UUID(ident1["ad_id"]).version, 4)
 
-    def test_cbt2_init_game_timeout_is_extended_only_for_version_endpoints(self):
+    def test_server_entry_timeout_applies_to_every_endpoint(self):
         class Session:
-            server_ip = "80.66.82.19"
-            server_port = 7030
+            _server_silence_timeout = 20.0
 
-            @staticmethod
-            def _handshake_stage_timeout(stage):
-                return 15.0
-
-            @staticmethod
-            def _handshake_timeout_reason(stage):
-                return f"default timeout for {stage}"
-
-        session = Session()
-        logs = []
-        self.assertTrue(rakbot.extend_cbt2_init_game_timeout(session, logs.append))
-        self.assertEqual(session._handshake_stage_timeout("init_game"), 45.0)
-        self.assertEqual(session._handshake_stage_timeout("auth_key"), 15.0)
-        self.assertIn("45с", logs[0])
-        self.assertIn("45.0s", session._handshake_timeout_reason("init_game"))
-
-        class NonCBTSession(Session):
-            server_ip = "80.66.82.51"
-            server_port = 5125
-
-        non_cbt = NonCBTSession()
-        self.assertFalse(rakbot.extend_cbt2_init_game_timeout(non_cbt))
-        self.assertEqual(non_cbt._handshake_stage_timeout("init_game"), 15.0)
+        for ip, port in (("80.66.82.19", 7030), ("80.66.82.51", 5125)):
+            with self.subTest(ip=ip, port=port):
+                session = Session()
+                session.server_ip, session.server_port = ip, port
+                logs = []
+                rakbot.configure_server_entry_timeout(session, logs.append)
+                self.assertEqual(rakbot.SERVER_ENTRY_TIMEOUT_SEC, 600.0)
+                self.assertEqual(session._handshake_stage_timeout("init_game"), 600.0)
+                self.assertEqual(session._handshake_stage_timeout("auth_key"), 600.0)
+                self.assertEqual(session._server_silence_timeout, 600.0)
+                self.assertIn("600с", logs[0])
+                self.assertIn("600.0s", session._handshake_timeout_reason("init_game"))
+                self.assertIn("600.0s", session._handshake_timeout_reason("auth_key"))
 
     def test_main_endpoint_helper(self):
         self.assertEqual(main.parse_server_endpoint("80.66.82.19:7030"), ("80.66.82.19", 7030))
@@ -2193,7 +2182,7 @@ finally:
             need_world_sync=False,
         )
         try:
-            self.assertGreaterEqual(bot_probe.session._server_silence_timeout, 45.0)
+            self.assertEqual(bot_probe.session._server_silence_timeout, 600.0)
             rakbot._THREAD_CONTEXT.session = bot_probe.session
             res_sync = packet_handler.samp_parse_packet(bytes([0x1E]) + b"\xAB" * 68)
             self.assertEqual(res_sync, {"type": "packet", "packet_id": 0x1E, "data": b""})

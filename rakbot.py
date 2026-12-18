@@ -80,31 +80,24 @@ def reset_global_chat_pace() -> None:
         _NEXT_GLOBAL_CHAT_AT = 0.0
 
 
-CBT2_INIT_GAME_TIMEOUT = 45.0
+SERVER_ENTRY_TIMEOUT_SEC = 600.0
 
 
-def extend_cbt2_init_game_timeout(session, log_fn=None):
-    """Allow CBT2 servers extra time to send INIT_GAME after CLIENT_JOIN."""
-    if not brversion.is_version_endpoint(session.server_ip, session.server_port):
-        return False
-    old_timeout = session._handshake_stage_timeout
-    old_reason = session._handshake_timeout_reason
-
+def configure_server_entry_timeout(session, log_fn=None):
+    """Use the same handshake and server-silence limit for every endpoint."""
     def timeout_for(stage):
-        if stage == "init_game":
-            return CBT2_INIT_GAME_TIMEOUT
-        return old_timeout(stage)
+        return SERVER_ENTRY_TIMEOUT_SEC
 
     def reason_for(stage):
         if stage == "init_game":
-            return f"no INIT_GAME after CLIENT_JOIN within {CBT2_INIT_GAME_TIMEOUT:.1f}s"
-        return old_reason(stage)
+            return f"no INIT_GAME after CLIENT_JOIN within {SERVER_ENTRY_TIMEOUT_SEC:.1f}s"
+        return f"no {stage.upper()} after {SERVER_ENTRY_TIMEOUT_SEC:.1f}s"
 
     session._handshake_stage_timeout = timeout_for
     session._handshake_timeout_reason = reason_for
+    session._server_silence_timeout = SERVER_ENTRY_TIMEOUT_SEC
     if log_fn is not None:
-        log_fn(f"CBT2: увеличено ожидание INIT_GAME после CLIENT_JOIN до {CBT2_INIT_GAME_TIMEOUT:.0f}с")
-    return True
+        log_fn(f"Тайм-аут входа и ожидания пакетов сервера: {SERVER_ENTRY_TIMEOUT_SEC:.0f}с")
 
 
 try:
@@ -627,7 +620,14 @@ def ensure_engine_runtime(engine=None):
         from logic.managers import AllPlayersInfo as _AllPlayersInfo, StreamInfo as _StreamInfo
         from samp import packet_handler as _samp_packet_handler
         from samp.parsers import RPC as _RPC, RPCParser as _RPCParser
+        from samp import session as _session_module
         from samp.session import SampSession as _SampSession
+
+        # Keep the existing maximum number of initial UDP requests, spreading
+        # them over the connection window instead of increasing request volume.
+        _session_module.OPEN_CONNECTION_REQUEST_RETRY_INTERVAL = (
+            SERVER_ENTRY_TIMEOUT_SEC / _session_module.OPEN_CONNECTION_REQUEST_MAX_ATTEMPTS
+        )
 
         # 1. Compact per-bot RakNet reliable/split caches (~800 KiB/bot -> ~85 KiB/bot: saves ~100 MiB @ 140 bots)
         _RakNetProtocol._RECEIVED_RELIABLE_CACHE_SIZE = 1024
@@ -1096,10 +1096,7 @@ def ensure_engine_runtime(engine=None):
                 self.session._bbot_pkt_hook = pkt_hook
                 self.session._bbot_need_world_sync = bool(need_world_sync)
                 self.session._bbot_in_world = False
-                self.session._server_silence_timeout = max(
-                    float(getattr(self.session, "_server_silence_timeout", 20.0)), 45.0
-                )
-                extend_cbt2_init_game_timeout(self.session, log_fn=log_fn)
+                configure_server_entry_timeout(self.session, log_fn=log_fn)
 
             def _start_window_title_updater(self):
                 pass
@@ -3340,7 +3337,8 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
                 proxy_address=proxy,
                 json_ui=JsonUIConfig(console_output=False),
                 registration=RegistrationConfig(
-                    enabled=True, auto_login=(mode == "existing"), password=account["password"]
+                    enabled=True, auto_login=(mode == "existing"), password=account["password"],
+                    ack_timeout=SERVER_ENTRY_TIMEOUT_SEC,
                 ),
                 local_emitter=emitter,
                 log_fn=_log_engine,

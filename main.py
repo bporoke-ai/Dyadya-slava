@@ -1587,7 +1587,8 @@ async def run_slava_test(shared, chat, ip, port, nick):
                      "mode": "auto", "tutorial_enabled": True}
             shared["bots"][1] = entry
             loop = asyncio.get_running_loop()
-            deadline = loop.time() + 1200
+            entry_deadline = loop.time() + rakbot.SERVER_ENTRY_TIMEOUT_SEC
+            deadline = None
             last_progress_at = loop.time()
             previous_progress = None
             while True:
@@ -1611,10 +1612,17 @@ async def run_slava_test(shared, chat, ip, port, nick):
                 if progress != previous_progress:
                     previous_progress = progress
                     last_progress_at = now
-                if now >= deadline:
+                if deadline is None:
+                    if details.get("state") in ("authenticated", "submitted") or world_evidence(details):
+                        deadline = now + 1200
+                        last_progress_at = now
+                    elif now >= entry_deadline:
+                        result = "entry_timeout"
+                        break
+                if deadline is not None and now >= deadline:
                     break
                 idle_limit = 75 if details.get("tutorial_task") else 120
-                if now - last_progress_at >= idle_limit:
+                if deadline is not None and now - last_progress_at >= idle_limit:
                     result = (stage or "waiting_quest") + "_timeout"
                     break
                 await asyncio.sleep(1)
@@ -1913,7 +1921,8 @@ async def run_cbt2_upgrade_test(shared, chat, ip: str, port: int, nick: str, pas
             }
             shared["bots"][1] = entry
             loop = asyncio.get_running_loop()
-            deadline = loop.time() + (900.0 if money_transfer else 300.0)
+            entry_deadline = loop.time() + rakbot.SERVER_ENTRY_TIMEOUT_SEC
+            deadline = None
             while not shared.get("stop_launch"):
                 details = read_status(entry)
                 capture(details)
@@ -1951,7 +1960,16 @@ async def run_cbt2_upgrade_test(shared, chat, ip: str, port: int, nick: str, pas
                     )
                     result = f"dropped:{auth_state}"
                     break
-                if loop.time() >= deadline:
+                now = loop.time()
+                if deadline is None:
+                    if auth_state in ("authenticated", "submitted") or world_evidence(details):
+                        deadline = now + (900.0 if money_transfer else 300.0)
+                    elif now >= entry_deadline:
+                        fall_stage = auth_state
+                        fall_reason = f"превышено время ожидания входа ({rakbot.SERVER_ENTRY_TIMEOUT_SEC:.0f} сек.)"
+                        result = "entry_timeout"
+                        break
+                if deadline is not None and now >= deadline:
                     fall_stage = (transfer_info.get("state") if money_transfer else None) or cbt2_info.get("stage_label") or cbt_state or auth_state
                     limit_sec = 900 if money_transfer else 300
                     fall_reason = f"превышен лимит времени теста ({limit_sec} сек.)"
@@ -2415,8 +2433,8 @@ async def run_dodge_farmer(shared, runner: dict) -> None:
 
                 loop = asyncio.get_running_loop()
                 started_mono = loop.time()
-                auth_deadline = started_mono + 45.0
-                full_deadline = started_mono + 150.0
+                auth_deadline = started_mono + rakbot.SERVER_ENTRY_TIMEOUT_SEC
+                full_deadline = None
 
                 while not runner["stop"] and process.poll() is None:
                     st_info = read_state_info(entry)
@@ -2425,6 +2443,7 @@ async def run_dodge_farmer(shared, runner: dict) -> None:
                         state in ("authenticated", "submitted") or world_evidence(st_info)
                     ):
                         account_registered = True
+                        full_deadline = loop.time() + 150.0
                         runner["registered_count"] += 1
                         await publish_status(force=True)
 
@@ -2442,7 +2461,7 @@ async def run_dodge_farmer(shared, runner: dict) -> None:
                     if not account_registered and now_loop >= auth_deadline:
                         transient_drop = True
                         break
-                    if now_loop >= full_deadline:
+                    if full_deadline is not None and now_loop >= full_deadline:
                         break
                     await publish_status(force=False)
                     await asyncio.sleep(0.2)
@@ -2693,7 +2712,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                     }
                     entries[my_num] = entry
                     loop = asyncio.get_running_loop()
-                    deadline = loop.time() + 65.0
+                    deadline = loop.time() + rakbot.SERVER_ENTRY_TIMEOUT_SEC
                     auth_since = None
                     while not shared["stop_launch"] and process.poll() is None:
                         await publish(
@@ -2960,7 +2979,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                          "mode": launch_mode, "password": password, "tutorial_enabled": tutorial,
                          "launch_pending": True}
                 entries[number] = entry
-                deadline = asyncio.get_running_loop().time() + 60
+                deadline = asyncio.get_running_loop().time() + rakbot.SERVER_ENTRY_TIMEOUT_SEC
                 while not shared["stop_launch"] and process.poll() is None:
                     await publish(f"Подключение бота #{number} — {nick}")
                     state = read_state(entry)
@@ -3169,7 +3188,7 @@ async def run_nick_check(shared, chat, ip, port, nicks, proxy, progress):
                 entry = {"process": process, "status": status, "nick": nick,
                          "endpoint": f"{ip}:{port}", "proxy": bool(proxy), "mode": "check"}
                 entries[number] = entry
-                deadline = asyncio.get_running_loop().time() + 90
+                deadline = asyncio.get_running_loop().time() + rakbot.SERVER_ENTRY_TIMEOUT_SEC
                 scan = {}
                 while process.poll() is None and asyncio.get_running_loop().time() < deadline \
                         and not shared["stop_launch"]:
@@ -3355,7 +3374,7 @@ async def run_secret(shared, chat, ip, port, nick, code, proxy, progress, method
                      "endpoint": f"{ip}:{port}", "proxy": bool(proxy), "mode": "secret",
                      "attempt": attempt}
             entries[1] = entry
-            deadline = asyncio.get_running_loop().time() + 180
+            deadline = asyncio.get_running_loop().time() + rakbot.SERVER_ENTRY_TIMEOUT_SEC
             scan = {}
             while process.poll() is None and asyncio.get_running_loop().time() < deadline \
                     and not shared["stop_launch"]:
@@ -3745,7 +3764,7 @@ def format_status(number, entry):
     if isinstance(failure, dict):
         lines.append(f"Ошибка: {failure.get('stage', '?')} — {failure.get('reason', '?')}"[:350])
     if entry.get("launch_timeout"):
-        lines.append("Превышено время ожидания входа (60 сек.)")
+        lines.append(f"Превышено время ожидания входа ({rakbot.SERVER_ENTRY_TIMEOUT_SEC:.0f} сек.)")
     if entry.get("mode") in ("check", "secret"):
         summary = scan_summary(details, entry)
         if summary:
