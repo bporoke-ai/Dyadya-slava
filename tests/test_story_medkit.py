@@ -3,6 +3,23 @@ from unittest.mock import Mock
 from story_medkit import FirstShop, medkit_slot, exit_pickup, BUY, USE, EXIT, DOOR, LINES
 
 class MedkitTests(unittest.TestCase):
+    def test_recorded_approach_without_pickup_never_activates_exit(self):
+        from story_paths import POINTS
+        api = Mock()
+        api.getbotinterior.return_value = 1
+        api.getbotsyncstate.return_value = "onfoot"
+        api.getbottargetposition.return_value = None
+        api.GetDialog.return_value = None
+        api.getallpickups.return_value = {}
+        shop = FirstShop()
+        for task, path in ((BUY, "medkit"), (EXIT, "first_exit")):
+            shop.quest(task)
+            api.getbotposition.return_value = POINTS[path][0]
+            shop.tick(api, Mock(), {}, False, 0)
+            self.assertEqual(api.MoveToCoord.call_args.args, POINTS[path][-1])
+        self.assertEqual(api.MoveToCoord.call_count, 2)
+        api.SendPickup.assert_not_called()
+
     def test_inventory_live_slot(self):
         d = {"o":1,"i":0,"it":[58,1,0,0,0,22,1,6,0,0]}
         self.assertEqual(medkit_slot(d),6)
@@ -22,7 +39,7 @@ class MedkitTests(unittest.TestCase):
         api.getbotsyncstate.return_value="onfoot"
         api.getbotposition.return_value=DOOR
         api.getbottargetposition.return_value=None
-        api.GetDialog.return_value={"dialog_id":5,"dialog_style":2,"dialog_title":"Магазин 24/7","dialog_button1":"Купить","dialog_info":"1. Телефон\\n2. Аптечка"}
+        api.GetDialog.return_value={"dialog_id":5,"dialog_style":2,"dialog_title":"Магазин 24/7","dialog_button1":"Купить","dialog_info":"1. Телефон\n2. Аптечка"}
         session=Mock()
         session.send_json.return_value=True
         api.SendDialogResponse.return_value=True

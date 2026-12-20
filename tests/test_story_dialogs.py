@@ -16,6 +16,14 @@ class Tests(unittest.TestCase):
         self.assertEqual(choose('Купить ремонтный набор', d), Action('shop_repair', 2))
         self.assertIsNone(choose('Войти в шахту', d))
 
+    def test_cached_first_shop_menu_does_not_buy_repair_kit(self):
+        old = dialog('Магазин 24/7', '1. Аптечка\n2. Ремонтный набор', 'Купить', style=2)
+        old['updated_at'] = 1.0
+        task = 'Купить ремонтный набор'
+        self.assertIsNone(choose(task, dict(old), answered=old))
+        fresh = dict(old, updated_at=2.0)
+        self.assertEqual(choose(task, fresh, answered=old), Action('shop_repair', 1))
+
     def test_tab_header(self):
         d = dialog('Магазин 24/7', 'Товар\tЦена\n1. Аптечка\t300 руб', 'Купить', style=5)
         self.assertEqual(choose('Купить аптечку', d), Action('shop_medkit', 0))

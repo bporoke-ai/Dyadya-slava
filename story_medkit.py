@@ -6,6 +6,7 @@ import math
 from story_live import norm
 from story_route import valid_position, slava_call_type, finish_call_line
 from story_dialogs import choose
+from story_paths import POINTS
 
 BUY = "купить аптечку"
 USE = "откройте инвентарь и примените аптечку"
@@ -169,11 +170,16 @@ class FirstShop:
                 return "shop_med_wait", "ожидается управление или завершение движения"
             point = marker_near(icons, CASHIER)
             if point is None:
-                point = CASHIER
-            if math.dist(pos, point) > 2:
+                point = POINTS["medkit"][-1]
+                radius = 0.65
+                if frozen is not False or math.dist(pos, point) > 5:
+                    return "shop_med_wait", "ожидается управление у кассы"
+            else:
+                radius = 2
+            if math.dist(pos, point) > radius:
                 if self.walk_point != point:
                     self.walk_point = point
-                    api.MoveToCoord(*point, mode="walk", completion_distance=1.0, stop_on_dialog=True)
+                    api.MoveToCoord(*point, mode="walk", completion_distance=radius / 2, stop_on_dialog=True)
                 return "shop_med_walk", "подход к списку товаров"
             if not self.buy_open:
                 self.buy_open = True
@@ -205,6 +211,11 @@ class FirstShop:
                 return "shop_med_exit", "ожидается доступное управление"
             pickup = exit_pickup(api.getallpickups())
             if pickup is None:
+                point = POINTS["first_exit"][-1]
+                if frozen is False and self.walk_point != point and 0.65 < math.dist(pos, point) <= 5:
+                    self.walk_point = point
+                    api.MoveToCoord(*point, mode="walk", completion_distance=0.4, stop_on_dialog=True)
+                    return "shop_med_exit", "подход к выходу по записи"
                 return "shop_med_exit", "ожидается однозначный пикап выхода"
             pid, point = pickup
             if math.dist(pos, point) > 0.9:

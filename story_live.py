@@ -100,12 +100,18 @@ def slava_car_task(task):
 
 
 def slava_car_candidate(task, vehicles, position):
-    """In the isolated tutorial world, accept only one nearby streamed car."""
+    if not slava_car_task(task):
+        return None
+    return unique_tutorial_car(vehicles, position)
+
+
+def unique_tutorial_car(vehicles, position):
+    """The isolated tutorial normally streams just one car, even after re-entry."""
     import math
     def valid_point(point):
         return isinstance(point, (list, tuple)) and len(point) == 3 and all(
             type(v) in (int, float) and math.isfinite(v) for v in point)
-    if not slava_car_task(task) or not valid_point(position) or not isinstance(vehicles, dict):
+    if not valid_point(position) or not isinstance(vehicles, dict):
         return None
     candidates = []
     for vid, car in vehicles.items():
@@ -122,13 +128,29 @@ def return_car_task(task):
 
 
 def return_car_candidate(task, vehicles, position, icons, assigned_id=None):
+    if not return_car_task(task):
+        return None
+    return tutorial_return_vehicle(vehicles, position, icons, assigned_id)
+
+
+def tutorial_return_vehicle(vehicles, position, icons, assigned_id):
+    candidate = unique_tutorial_car(vehicles, position)
+    if candidate is not None:
+        return candidate
+    # In a crowded scene keep the stricter check. Never guess between cars.
+    if assigned_id is None:
+        return None
+    return rental_at_marker(vehicles, position, icons, assigned_id)
+
+
+def rental_at_marker(vehicles, position, icons, assigned_id):
     """Match the current quest GPS marker to the previously rented car.
     Never select unrelated traffic when the marker or vehicle is ambiguous."""
     import math
     def valid(p):
         return isinstance(p, (list, tuple)) and len(p) == 3 and all(
             type(v) in (int, float) and math.isfinite(v) for v in p)
-    if (not return_car_task(task) or not valid(position)
+    if (not valid(position)
             or not isinstance(vehicles, dict) or not isinstance(icons, dict)):
         return None
     markers = {tuple(m["position"]) for m in icons.values()

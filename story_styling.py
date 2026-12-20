@@ -1,47 +1,15 @@
 """Recorded route from the first shop to the styling center.
 
-PCAP elapsed 191.547–237.655 seconds; video 39074.mp4 around 02:30–03:40.
+PCAP elapsed 191.398–237.655 seconds; video 39074.mp4 around 02:30–03:40.
 Used only by the existing authorized tutorial-test controller.
 Paint and the subsequent call follow the captured sequence at 241.641–261.545s.
 """
 import math
 from story_live import norm
 from story_route import valid_position, finish_call_line, slava_call_type
+from story_paths import POINTS
 
-ROUTE = (
-    (2307.605, -1917.152, 21.036),
-    (2304.434, -1911.407, 21.029),
-    (2296.587, -1906.842, 21.031),
-    (2293.614, -1902.096, 21.031),
-    (2293.414, -1888.754, 21.031),
-    (2300.133, -1883.872, 21.030),
-    (2339.834, -1882.418, 21.029),
-    (2404.629, -1882.109, 21.029),
-    (2440.412, -1878.588, 21.030),
-    (2449.868, -1881.502, 21.031),
-    (2457.698, -1887.282, 21.031),
-    (2462.842, -1894.650, 21.031),
-    (2465.664, -1905.020, 21.031),
-    (2465.201, -1963.921, 21.029),
-    (2464.472, -2037.783, 21.030),
-    (2463.588, -2127.420, 21.030),
-    (2463.120, -2174.864, 21.021),
-    (2462.614, -2226.172, 21.008),
-    (2461.682, -2320.518, 20.983),
-    (2461.162, -2373.857, 20.983),
-    (2460.609, -2430.813, 20.983),
-    (2460.964, -2506.018, 20.987),
-    (2460.885, -2546.130, 20.986),
-    (2454.853, -2559.124, 20.988),
-    (2443.595, -2567.687, 20.948),
-    (2432.468, -2569.811, 21.023),
-    (2393.832, -2567.092, 20.999),
-    (2382.649, -2568.613, 21.018),
-    (2368.850, -2575.942, 22.417),
-    (2346.943, -2592.782, 21.476),
-    (2330.350, -2601.576, 21.109),
-    (2313.583, -2607.240, 21.007),
-)
+ROUTE = POINTS["styling"]
 DESTINATION = (2314.316650390625, -2607.40625, 20.975709915161133)
 LINES = ("цвет посолидней подбери", "мокрый асфальт", "у молодежи модный")
 # Video shows this ready-made black color at 0 RUB. The menu's m field is
@@ -112,6 +80,13 @@ class StylingDrive:
             self.active = True
         elif task:
             self.reset()
+
+    def needs_boarding(self, shop, sync, interior):
+        """The destination can arrive while the player is still outside the first shop."""
+        return (self.active and self.index is None and not self.error
+                and not self.arrival_seen and not self.garage_seen and not self.paint_sent
+                and shop.use_sent and shop.inv_closed and not shop.error
+                and sync == 'onfoot' and interior == 0)
 
     def ui(self, iid, data, now, interior, pos):
         if not self.active or not isinstance(data, dict):

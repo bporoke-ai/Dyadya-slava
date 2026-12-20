@@ -1,40 +1,10 @@
-"""First 24/7 drive, sampled from the 74-byte position candidates in
-PCAPdroid_13_дек._21_30_47.pcap, elapsed 85.978–140.9 seconds.
-Only used by the existing authorized tutorial test mode; no network I/O here.
-The recorded endpoint is the parking place outside the shop, not its interior.
-"""
+"""Movement and interactions for authorized tutorial tests."""
 import math
 import re
 from tutorial import normalize
+from story_paths import POINTS
 
-FIRST_SHOP_ROUTE = (
-    (2750.61, -2419.57, 20.90),
-    (2775.58, -2382.48, 21.03),
-    (2785.22, -2353.32, 20.56),
-    (2789.13, -2329.34, 19.20),
-    (2790.83, -2260.66, 18.02),
-    (2791.39, -2181.82, 18.01),
-    (2784.76, -2162.64, 18.00),
-    (2770.66, -2149.17, 18.48),
-    (2759.98, -2144.90, 19.26),
-    (2749.26, -2143.87, 20.23),
-    (2719.00, -2148.43, 21.01),
-    (2674.66, -2145.68, 21.07),
-    (2604.15, -2150.76, 21.02),
-    (2523.55, -2150.95, 21.02),
-    (2442.08, -2151.11, 21.03),
-    (2354.81, -2151.28, 21.03),
-    (2267.76, -2151.43, 21.04),
-    (2249.70, -2148.57, 21.04),
-    (2237.06, -2139.44, 21.03),
-    (2230.60, -2129.43, 21.04),
-    (2228.96, -2121.99, 21.03),
-    (2237.89, -2093.10, 21.04),
-    (2239.42, -2078.17, 21.03),
-    (2268.62, -2030.94, 21.07),
-    (2299.14, -1947.53, 21.05),
-    (2307.31, -1918.29, 21.04),
-)
+FIRST_SHOP_ROUTE = POINTS["first_shop"]
 
 
 def first_shop_task(task):
@@ -45,8 +15,9 @@ def first_shop_task(task):
 
 
 # The call is visible at about 01:24 of 39074.mp4, near (2237,-2096,21).
-# Point 22 is the closest sampled route point; live call events take precedence.
-CALL_GATE_INDEX = 21
+# Match the recorded turn rather than a fixed index in a particular sampling.
+CALL_GATE_INDEX = min(range(len(FIRST_SHOP_ROUTE)),
+                      key=lambda i: math.dist(FIRST_SHOP_ROUTE[i], (2237, -2096, 21)))
 # Decoded and checksum-validated original capture: 135.751s, interface
 # 114, {"c":1}, reliable (2), NOT reliable-ordered (3).
 CALL_LINE_FINISHED = {"c": 1}
@@ -179,13 +150,8 @@ class FirstShopDrive:
         return self.index == len(FIRST_SHOP_ROUTE)
 
 
-# Last outdoor on-foot candidate before the interior transition at 145s.
-FIRST_SHOP_ENTRANCE = (2310.625, -1911.559448, 22.008751)
-FIRST_SHOP_FOOT_ROUTE = (
-    (2305.692871, -1917.777710, 21.852501),
-    (2307.830811, -1913.868652, 21.852501),
-    FIRST_SHOP_ENTRANCE,
-)
+FIRST_SHOP_FOOT_ROUTE = POINTS["first_door"]
+FIRST_SHOP_ENTRANCE = FIRST_SHOP_FOOT_ROUTE[-1]
 
 
 def first_shop_entry_task(task):
@@ -313,3 +279,116 @@ class FirstShopEntry:
     def entered(self, interior):
         return (self.started and self.initial_interior is not None
                 and interior is not None and interior != self.initial_interior)
+
+
+class QuestDrive:
+    """Follow fresh short server checkpoints after the first shop, never a distant GPS pin."""
+
+    TASKS = {"ехать на заправку", "отъехать от заправки", "отправиться в арзамас", "отправиться к шахте",
+             "вернуться к дяде славе"}
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.active = False
+        self.points = {}
+        self.sent = set()
+        self.failed = False
+
+    def quest(self, task):
+        self.reset()
+        self.active = normalize(task) in self.TASKS or first_shop_task(task)
+
+    def observe(self, source, point):
+        if self.active:
+            self.points[source] = tuple(point) if valid_position(point) else None
+
+    def tick(self, api, frozen, busy):
+        if self.failed:
+            return "route_failed"
+        if not self.active or busy or frozen is not False or api.getbotinterior() != 0:
+            return "route_wait_control"
+        if api.getbotsyncstate() != "vehicle":
+            return "route_wait_driver"
+        if api.getbottargetposition() is not None:
+            return "route_moving"
+        targets = {p for p in self.points.values() if p is not None}
+        if len(targets) != 1:
+            return "route_wait_checkpoint"
+        target = targets.pop()
+        if target in self.sent:
+            return "route_wait_next"
+        pos = api.getbotposition()
+        if not valid_position(pos) or math.dist(pos, target) > 40 or abs(pos[2] - target[2]) > 4:
+            return "route_wait_nearby"
+        self.sent.add(target)
+        if math.dist(pos, target) <= 1.5:
+            return "route_wait_next"
+        api.MoveToCoord(*target, mode="vehicle", completion_distance=1.5, stop_on_dialog=True)
+        return "route_dispatched"
+
+
+class LaterWalk:
+    """Short pedestrian legs of the second shop and mine in tutorial_test only."""
+
+    TASKS = {
+        "выйти из магазина", "выйти из магазина 24/7", "выйти из магазина '24/7'",
+        "купить ремонтный набор", "войти в шахту", "переодеться в рабочую форму",
+        "сдать руду на пункт", "сдайте руду на пункт", "сдайте руду на ленту",
+        "уволиться с работы и сдать форму", "выйти из шахты",
+    }
+
+    def __init__(self):
+        self.quest(None)
+
+    def quest(self, task):
+        self.task = normalize(task)
+        self.entry = first_shop_entry_task(task) or self.task in (
+            "войти в шахту", "купить канистру с бензином")
+        self.active = self.entry or self.task in self.TASKS
+        self.target = None
+        self.sent = set()
+        self.exit_sent = False
+        self.stopped_at = None
+        self.failed = False
+
+    def observe(self, point):
+        if self.active:
+            self.target = tuple(point) if valid_position(point) else None
+
+    def tick(self, api, frozen, now):
+        if self.failed:
+            return "foot_failed"
+        if not self.active or frozen is not False or api.getbottargetposition() is not None:
+            self.stopped_at = None
+            return "foot_wait_control"
+        target = self.target
+        pos = api.getbotposition()
+        if target is None or not valid_position(pos):
+            return "foot_wait_checkpoint"
+        distance = math.dist(pos, target)
+        if distance > 40 or abs(pos[2] - target[2]) > 4:
+            return "foot_wait_nearby"
+        sync = api.getbotsyncstate()
+        if sync == "vehicle" and self.entry and api.getbotinterior() == 0:
+            if self.exit_sent:
+                return "foot_wait_exit"
+            if self.stopped_at is None or math.dist(pos, self.stopped_at[1]) > 0.5:
+                self.stopped_at = now, tuple(pos)
+            if now - self.stopped_at[0] < 1:
+                return "foot_wait_park"
+            self.exit_sent = True
+            if not api.setbotvehicle(0):
+                self.failed = True
+                return "foot_failed"
+            return "foot_wait_exit"
+        if sync != "onfoot":
+            return "foot_wait_control"
+        if self.entry and api.getbotinterior() != 0:
+            return "foot_wait_next"
+        if target in self.sent or distance <= 1:
+            return "foot_wait_next"
+        self.sent.add(target)
+        api.MoveToCoord(*target, mode="walk", completion_distance=0.5, stop_on_dialog=True)
+        return "foot_dispatched"

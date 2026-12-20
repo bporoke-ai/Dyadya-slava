@@ -34,6 +34,25 @@ class SlavaCarTests(unittest.TestCase):
         self.assertIsNone(return_car_candidate(task, cars, self.position, {}, 17))
         self.assertEqual(return_car_candidate(task, self.car, self.position, icons), (17, (103., 101., 20.)))
 
+    def test_only_car_without_marker_or_saved_rental(self):
+        for task in ("Сесть в автомобиль", "Сядьте в автомобиль"):
+            for old_id in (None, 42, 17):
+                with self.subTest(task=task, old_id=old_id):
+                    self.assertEqual(return_car_candidate(task, self.car, self.position, {}, old_id),
+                                     (17, (103., 101., 20.)))
+
+    def test_stream_refresh_and_stale_gps(self):
+        task = "Сесть в автомобиль"
+        stale = {0: dict(type=85, style=0, position=(130, 100, 20))}
+        for missing in (None, {}, {11: dict(x=90, y=100, z=40)}):
+            self.assertIsNone(return_car_candidate(task, missing, self.position, stale, 11))
+        self.assertEqual(return_car_candidate(task, self.car, self.position, stale, 11)[0], 17)
+        self.assertIsNone(return_car_candidate("Купить аптечку", self.car, self.position, {}, 17))
+
+    def test_no_guess_between_two_cars_without_marker(self):
+        cars = self.car | {18: dict(x=101, y=100, z=20)}
+        self.assertIsNone(return_car_candidate("Сесть в автомобиль", cars, self.position, {}, None))
+
     def test_wrong_task(self):
         self.assertIsNone(slava_car_candidate('Подойти к парковке автомобилей', self.car, self.position))
 

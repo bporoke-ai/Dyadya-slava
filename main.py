@@ -1198,7 +1198,8 @@ async def show_section(update, context, section):
             update,
             "🧪 Тесты\n\n"
             "Проверочные запуски на 1 новом аккаунте с пошаговым логом и выгрузкой JSON-отчёта:\n\n"
-            "👴 Тест Дяди Славы — проверка прохождения начального квеста и диалогов Дяди Славы.\n"
+            "👴 Тест Дяди Славы — один клиент на тестовом сервере. После магазина проверяет "
+            "посадку и продолжает по доступным заданиям. При остановке пришлёт этап и отчёт.\n"
             "💎 Тест автопрокачки CBT2 — проверка пропуска обучения (/stopq), покупки и активации "
             "VIP Silver 365д и прокачки до 3 уровня через «Кейс Бомжа» с подробным логом каждого "
             "шага и точным указанием момента сбоя.\n"
@@ -1564,15 +1565,80 @@ async def launch_accounts(update, context):
         shared["message_task"] = asyncio.create_task(periodic_auto_messages(shared, texts, interval))
 
 
+SLAVA_CASE_EVENTS = ("story_case_menu", "story_case_result", "story_reward_list")
+
+
+def slava_diagnostics(current):
+    """Keep the test report small and omit account, chat, raw UI and transport logs."""
+    data = {k: current[k] for k in ("state", "in_world", "tutorial_task", "tutorial", "frozen",
+                                    "checkpoint", "race_checkpoint") if k in current}
+    gift = current.get("tutorial_gift")
+    work = current.get("tutorial_work")
+    if isinstance(work, dict) and work:
+        counts = ("recommended_octane", "fuel_liters", "fuel_cost", "mine_start", "mine_target",
+                  "mine_scale", "ore_delivered_kg", "shift_ore_kg", "shift_rubles")
+        flags = ("fuel_next_task", "fuel_canister_requested", "canister_next_task", "shop_repair_requested",
+                 "repair_next_task", "mine_job_requested", "mine_end_requested", "ore_task_seen")
+        data["tutorial_work"] = {k: work[k] for k in counts
+                                 if type(work.get(k)) is int and 0 <= work[k] < 10**8}
+        data["tutorial_work"].update({k: True for k in flags if work.get(k) is True})
+    if isinstance(gift, dict) and gift.get("stage") in ("prompt", "menu", "preview", "notified"):
+        data["tutorial_gift"] = {"stage": gift["stage"]}
+        if gift["stage"] == "notified":
+            for field in ("rubles", "xp", "level"):
+                if type(gift.get(field)) is int and 0 <= gift[field] < 10**10:
+                    data["tutorial_gift"][field] = gift[field]
+    failure = current.get("failure")
+    if isinstance(failure, dict) and failure.get("code") in LAUNCH_TERMINAL_STATES + ("server_loading",):
+        data["failure"] = {"code": failure["code"]}
+        stage = failure.get("stage")
+        if isinstance(stage, str) and re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]{0,63}", stage):
+            data["failure"]["stage"] = stage
+    character = current.get("character")
+    if isinstance(character, dict):
+        data["character"] = {k: character[k] for k in ("position", "target", "sync", "interior")
+                             if k in character}
+    if current.get("test_timeline"):
+        fields = ("unix_ms", "event", "state", "vehicle_id", "dispatched", "error", "sent",
+                  "markers", "vehicles", "candidates", "count", "path", "index")
+        story = [row for row in current["test_timeline"] if isinstance(row, dict)
+                 and str(row.get("event", "")).startswith(("car_", "shop_", "styling_", "route_", "story_"))]
+        data["case_events"] = sorted({row["event"] for row in story if row["event"] in SLAVA_CASE_EVENTS})
+        data["test_timeline"] = [{k: row[k] for k in fields if k in row} for row in story[-12:]]
+    return data
+
+
 async def run_slava_test(shared, chat, ip, port, nick):
     snapshots = []
+    last_task = last_stage = None
+    entered_world = False
+    last_failure = None
+    observed = set()
+    gift = {}
+    work = {}
     result = "timeout"
     entry = None
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     def capture():
+        nonlocal last_task, last_stage, entered_world, last_failure, gift
         if entry is not None:
-            current = read_status(entry)
+            current = slava_diagnostics(read_status(entry) or {})
+            if current.get("in_world") is True:
+                entered_world = True
+                last_failure = None
+            if current.get("failure"):
+                last_failure = current["failure"]
+            observed.update(current.get("case_events", ()))
+            if current.get("tutorial_work"):
+                work.clear()
+                work.update(current["tutorial_work"])
+            if current.get("tutorial_gift"):
+                gift = current["tutorial_gift"]
+            if current.get("tutorial_task"):
+                last_task = current["tutorial_task"]
+            if current.get("tutorial") not in (None, "waiting_quest"):
+                last_stage = current.get("tutorial")
             if current and (not snapshots or snapshots[-1]["status"] != current):
                 snapshots.append({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                                   "status": current})
@@ -1608,14 +1674,23 @@ async def run_slava_test(shared, chat, ip, port, nick):
                     result = "process_exited"
                     break
                 stage = details.get("tutorial")
-                if stage in ("kiosk_hint_close_failed", "walk_failed", "interaction_failed", "kiosk_pickup_failed"):
+                if stage in ("kiosk_hint_close_failed", "walk_failed", "interaction_failed", "kiosk_pickup_failed",
+                             "shop_med_failed", "styling_failed", "route_failed", "foot_failed", "car_entry_failed",
+                             "car_walk_failed", "car_hint_failed", "story_call_failed", "story_hint_failed",
+                             "route_transfer_timeout", "parking_interaction_failed", "engine_start_failed", "shop_drive_failed",
+                             "shop_call_failed", "shop_entry_failed"):
                     result = stage
+                    break
+                if (details.get("tutorial_gift", {}).get("stage") == "notified"
+                        and {"rubles", "xp", "level"} <= gift.keys()):
+                    result = "gift_notifications_seen"
                     break
                 character = details.get("character") or {}
                 position = character.get("position")
                 rounded = tuple(round(v, 1) for v in position) if isinstance(position, (list, tuple)) and len(position) == 3 and all(type(v) in (int, float) and math.isfinite(v) for v in position) else None
                 progress = (details.get("state"), details.get("tutorial_task"), stage,
-                            rounded, character.get("sync"), character.get("interior"))
+                            rounded, character.get("sync"), character.get("interior"),
+                            details.get("tutorial_work"), details.get("tutorial_gift"))
                 now = loop.time()
                 if progress != previous_progress:
                     previous_progress = progress
@@ -1644,12 +1719,44 @@ async def run_slava_test(shared, chat, ip, port, nick):
             except Exception as exc:
                 result += ":stop_error:" + type(exc).__name__
             capture()
-        report = {"test": "slava", "endpoint": f"{ip}:{port}", "nick": nick,
+        if result == "process_exited":
+            if last_failure:
+                result = last_failure["code"]
+            elif snapshots and snapshots[-1]["status"].get("state") in LAUNCH_TERMINAL_STATES:
+                result = snapshots[-1]["status"]["state"]
+        report = {"test": "slava", "last_task": last_task, "last_stage": last_stage,
+                  "entered_world": entered_world, "failure": last_failure,
+                  "case_menu_seen": "story_case_menu" in observed,
+                  "case_result_seen": "story_case_result" in observed,
+                  "reward_list_seen": "story_reward_list" in observed,
+                  "tutorial_gift": gift,
+                  "tutorial_work": work,
+                  "reward_verified": False,
                   "started_at": started, "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                   "result": result, "snapshots": snapshots}
         document = BytesIO(json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8"))
-        await chat.send_document(document=document, filename="slava_test.json",
-                                 caption="Тест дяди Славы: " + result)
+        stage = (last_failure or {}).get("stage") or last_stage or "нет данных"
+        world = "подтверждён" if entered_world else "не подтверждён"
+        reward = "Начисление награды не подтверждено."
+        if gift.get("stage") == "notified":
+            notices = [f"{gift[key]} {label}" for key, label in
+                       (("rubles", "руб."), ("level", "ур."), ("xp", "ед. опыта")) if key in gift]
+            reward = "Сервер сообщил о выдаче в «Добычу»."
+            if notices:
+                reward += " Последующие уведомления — " + ", ".join(notices) + "."
+            reward += " Изменение инвентаря не проверено."
+        receipts = []
+        if "fuel_liters" in work and "fuel_cost" in work:
+            receipts.append(f"АЗС — {work['fuel_liters']} л за {work['fuel_cost']} руб.")
+        if "ore_delivered_kg" in work:
+            receipts.append(f"На ленту сдано {work['ore_delivered_kg']} кг")
+        if "shift_rubles" in work:
+            receipts.append(f"По сообщению о смене заработано {work['shift_rubles']} руб.")
+        summary = "".join(line + "\n" for line in receipts)
+        caption = (f"Тест Дяди Славы · {result}\nВход в мир {world}\n"
+                   f"Задание — {str(last_task or 'не получено')[:240]}\n"
+                   f"Этап — {stage}\n{summary}{reward}")
+        await chat.send_document(document=document, filename="slava_test.json", caption=caption)
 
 
 async def begin_slava_test(update, context):
@@ -1673,7 +1780,7 @@ async def begin_slava_test(update, context):
     nick = rakbot.random_nick(ip, port, set())
     shared["launch_task"] = asyncio.create_task(run_slava_test(shared, update.effective_chat, ip, port, nick))
     await show_screen(update, f"Тест запущен: {ip}:{port}, один новый аккаунт, без прокси, автопрокачки и автосообщений. "
-                      "После остановки или отсутствия прогресса будет отправлен JSON-отчёт.", reply_markup=menu())
+                      "После остановки пришлю последнее задание, этап и slava_test.json.", reply_markup=menu())
 
 
 def format_cbt2_upgrade_log(cbt2_info: dict | None, *, max_trace: int | None = None) -> str:
@@ -3592,6 +3699,39 @@ def tutorial_summary(details, enabled):
         "car_wait_sync": "⏳ Ожидание пешей синхронизации",
         "car_wait_unfreeze": "⏳ Ожидание разморозки",
         "car_wait_dialog": "⏳ Ожидание закрытия диалога",
+        "car_wait_exit": "⏳ Ожидание выхода на улицу перед посадкой",
+        "car_seated": "🚗 Посадка подтверждена, ждём новое задание",
+        "story_call_answered": "📞 Ответ на звонок Дяди Славы отправлен",
+        "story_call_failed": "⚠️ Не удалось ответить на звонок Дяди Славы",
+        "story_hint_wait": "⏳ Открыта подсказка к заданию",
+        "story_hint_closed": "✅ Отправлен запрос на закрытие подсказки",
+        "story_hint_failed": "⚠️ Не удалось закрыть подсказку",
+        "shop_repair_menu_requested": "🛒 Ожидание нового меню для покупки ремкомплекта",
+        "fuel_wait_input": "⛽ Открыто меню АЗС, нужна ручная заправка",
+        "mine_progress": "⛏ Появилась шкала добычи руды",
+        "mine_wait_input": "⛏ Для добычи руды требуется действие в мини-игре",
+        "route_dispatched": "🧭 Движение к следующей точке маршрута запрошено",
+        "route_moving": "🧭 Движение по маршруту",
+        "route_wait_checkpoint": "⏳ Ожидание новой точки маршрута",
+        "route_wait_next": "⏳ Ожидание следующей точки или задания",
+        "route_wait_nearby": "⏳ Точка маршрута слишком далеко или на другой высоте",
+        "route_wait_control": "⏳ Ожидание управления на маршруте",
+        "route_wait_driver": "⏳ Ожидание подтверждения посадки за руль",
+        "route_wait_park": "🅿️ Ожидание остановки машины",
+        "route_wait_exit": "🚶 Запрошен выход из машины",
+        "route_skip_requested": "⏳ Отправлен запрос на пропуск поездки",
+        "route_wait_transfer": "⏳ Конец записи, ждём следующую точку или участок",
+        "route_transfer_timeout": "⚠️ Переход к следующему участку не подтверждён",
+        "route_failed": "⚠️ Движение по маршруту прервано",
+        "foot_wait_park": "🅿️ Ожидание остановки перед выходом",
+        "foot_wait_exit": "🚶 Ожидание выхода из машины",
+        "foot_wait_control": "⏳ Ожидание управления персонажем",
+        "foot_wait_checkpoint": "⏳ Ожидание пешей точки текущего задания",
+        "foot_wait_nearby": "⏳ Пешая точка слишком далеко или на другой высоте",
+        "foot_wait_next": "⏳ Ожидание следующей пешей точки",
+        "foot_dispatched": "🚶 Запрошен переход к точке задания",
+        "foot_wait_quest": "⏳ Ответ отправлен, ждём смену задания",
+        "foot_failed": "⚠️ Ошибка пешего этапа",
         "engine_wait_prompt": "⏳ Ожидание уведомления о запуске двигателя",
         "engine_wait_driver": "⏳ Ожидание состояния водителя",
         "engine_wait_npc": "⏳ Ожидание закрытия NPC",
