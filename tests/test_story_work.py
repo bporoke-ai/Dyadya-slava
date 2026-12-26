@@ -66,10 +66,55 @@ class TestWork(unittest.TestCase):
         self.api.getbotposition.return_value = (1, 2, 3)
         self.assertIsNone(pick())
 
-    def test_canister_at_pump_rejects_changed_price(self):
-        self.work.quest(CANISTER)
-        self.api.getbotposition.return_value = POINTS["canister"][-1]
+    def at_pump(self, answered=True):
+        self.work.quest(CANISTER, station_call_complete=answered)
+        self.api.getbotposition.return_value = (2241.38, -1783.49, 21.76)
         self.api.getbotinterior.return_value = 0
+        self.api.getallpickups.return_value = {
+            90: dict(model_id=1650, spawn_type=23, x=2241.57, y=-1783.60, z=21.76)}
+        return dialog("Покупка канистры", "Канистра на этой заправке стоит 500 руб Вы хотите купить ее?")
+
+    def contact_canister(self):
+        self.assertEqual(self.work.pickup_tick(self.api, "canister", False, now=1), "canister_wait_contact")
+        self.api.SendPickup.assert_not_called()
+        return self.work.pickup_tick(self.api, "canister", False, now=1.3)
+
+    def test_canister_requires_station_call_then_pickup_then_new_dialog(self):
+        d = self.at_pump(False)
+        pick = lambda: self.work.dialog_action(self.api, CANISTER, d, None, CANISTER)
+        self.assertEqual(self.work.pickup_tick(self.api, "canister", False), "story_missing_station_call")
+        self.api.SendPickup.assert_not_called()
+        self.work.shown(*d.values())
+        self.assertIsNone(pick())
+        self.work.quest(FUEL)
+        self.at_pump()
+        self.work.shown(*d.values())
+        self.assertIsNone(pick())
+        self.work.quest(FUEL)
+        self.at_pump()
+        self.assertEqual(self.contact_canister(), "story_pickup_sent")
+        self.assertIsNone(pick())
+        self.work.shown(*d.values())
+        self.api.getbotposition.return_value = (2244, -1783.60, 21.76)
+        self.assertIsNone(pick())
+        self.api.getbotposition.return_value = (2241.38, -1783.49, 21.76)
+        self.assertEqual(pick().kind, "fuel_canister")
+        self.work.quest(REPAIR)
+        self.at_pump()
+        self.work.shown(*d.values())
+        self.assertIsNone(pick())
+
+    def test_refused_pickup_never_authorizes_dialog(self):
+        d = self.at_pump()
+        self.api.SendPickup.return_value = False
+        self.assertEqual(self.contact_canister(), "route_failed")
+        self.work.shown(*d.values())
+        self.assertIsNone(self.work.dialog_action(self.api, CANISTER, d, None, CANISTER))
+
+    def test_canister_at_pump_rejects_changed_price(self):
+        self.at_pump()
+        self.assertEqual(self.contact_canister(), "story_pickup_sent")
+        self.api.SendPickup.assert_called_once_with(90)
         for price in (501, 500):
             d = dialog("{FFCD00}Покупка канистры",
                        f"{{FFFFFF}}Канистра на этой заправке стоит {price} руб\nВы хотите купить ее?")
@@ -152,3 +197,67 @@ class TestSlider(unittest.TestCase):
             self.assertIsNone(bar.observe(sample(x,100,False)))
         for _ in range(5):
             self.assertIsNone(bar.observe(sample(130,100)))
+
+
+class PickupTests(unittest.TestCase):
+    def setUp(self):
+        self.api = Mock()
+        self.api.is_connected.return_value = True
+        self.api.getbotsyncstate.return_value = "onfoot"
+        self.api.getbottargetposition.return_value = None
+        self.work = TutorialWork()
+
+    def test_one_live_pickup_per_station_and_mine_task(self):
+        for i, (task, key, model, interior) in enumerate((
+                (CANISTER, "canister", 1650, 0),
+                ("Войти в магазин '24/7'", "second_door", 19132, 0),
+                ("Выйти из магазина", "second_exit", 19132, 1),
+                (UNIFORM, "locker", 1275, 1),
+                ("Уволиться с работы и сдать форму", "foreman", 1275, 1),
+                ("Выйти из шахты", "mine_exit", 1318, 1))):
+            self.work.quest(task, station_call_complete=task == CANISTER)
+            self.api.getbotinterior.return_value = interior
+            pos = self.api.getbotposition.return_value = POINTS[key][-1]
+            row = dict(model_id=model, spawn_type=23, x=pos[0], y=pos[1], z=pos[2])
+            for bad in ({}, {7: row, 8: row}, {7: dict(row, spawn_type=0)},
+                        {7: dict(row, model_id=0)}, {7: dict(row, y=pos[1]+4)}):
+                self.api.getallpickups.return_value = bad
+                self.assertEqual(self.work.pickup_tick(self.api, key, False, now=1), "story_wait_pickup")
+            self.api.getallpickups.return_value = {50+i: row}
+            self.assertIsNone(self.work.pickup_tick(self.api, key, True))
+            self.assertEqual(self.api.SendPickup.call_count, i)
+            if task == CANISTER:
+                self.assertEqual(self.work.pickup_tick(self.api, key, False, now=2), "canister_wait_contact")
+                self.api.SendPickup.assert_not_called()
+            for _ in range(2):
+                self.work.quest(task)
+                self.assertEqual(self.work.pickup_tick(self.api, key, False, now=2.3), "story_pickup_sent")
+            self.api.SendPickup.assert_called_with(50+i)
+            self.assertEqual(self.api.SendPickup.call_count, i+1)
+
+    def test_repair_needs_fresh_response_even_when_menus_are_identical(self):
+        self.work.quest(REPAIR)
+        self.api.getbotposition.return_value = POINTS["repair"][1]
+        self.api.getbotinterior.return_value = 1
+        self.api.getall3dtextlabels.return_value = {
+            4:dict(x=1547.13, y=414.24, z=1001.8, text="Список товаров Введите /buy")}
+        old = dialog("Магазин 24/7", "1. Аптечка\t300 руб\n2. Ремонтный набор\t790 руб", "Купить", "", 4)
+        self.assertTrue(self.work.request_menu(self.api, False))
+        self.assertIsNone(self.work.dialog_action(self.api, REPAIR, old, old, REPAIR))
+        self.work.shown(*old.values())
+        action = self.work.dialog_action(self.api, REPAIR, dict(old), old, REPAIR)
+        self.assertEqual((action.kind, action.value), ("shop_repair", 1))
+
+    def test_hint_waits_for_close_confirmation(self):
+        self.work.quest(REPAIR)
+        self.work.quest("Выйти из магазина '24/7'")
+        self.work.ui(87, {"o": 1, "id": 24}, 1)
+        self.assertIsNone(self.work.pickup_tick(self.api, "second_exit", False))
+        self.assertEqual(self.work.hint_tick(Mock(), 4), "story_hint_closed")
+        self.assertTrue(self.work.report["repair_hint_requested"])
+        self.assertNotIn("repair_hint_closed", self.work.report)
+        self.work.ui(87, {"c": 1, "id": 2}, 4.5)
+        self.assertEqual(self.work.waiting, "story_hint_wait_close")
+        self.work.ui(87, {"c": 1}, 5)
+        self.assertTrue(self.work.report["repair_hint_closed"])
+        self.assertIsNone(self.work.waiting)

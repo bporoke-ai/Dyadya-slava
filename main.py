@@ -19,11 +19,12 @@ from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import rakbot
+from story_paths import progress_text
+from story_work import CANISTER_FAILURES
 import stations
 import brversion
 import cbt2_transfer
 from chatmatch import is_allowed_autotext
-from local_waves import LocalWaveQueue
 from resources import MIB, memory_budget, launch_headroom
 from proxy_check import configured_test
 import free_proxies
@@ -163,12 +164,6 @@ def batch_summary(data):
     in_world = sum(world_evidence(item) for item in snapshots)
     pending_raw = data.get("batch_pending_count")
     in_queue = pending_raw if type(pending_raw) is int else max(0, total - attempted)
-    local_queue = ""
-    if "batch_waiting_waves" in data and not data.get("stop_launch"):
-        local_queue = (
-            f"Подготовлено партий в локальной очереди: "
-            f"{data['batch_waiting_waves']}/{LocalWaveQueue.MAX_WAITING}\n"
-        )
     dead_count = sum(
         1
         for entry in entries.values()
@@ -182,7 +177,6 @@ def batch_summary(data):
         f"Регистрация отправлена, ждём игровые данные: {sum(item.get('state') == 'submitted' and not world_evidence(item) for item in snapshots)}\n"
         f"Ожидают соединения: {states.count('connecting')}\n"
         f"В очереди: {in_queue}\n"
-        f"{local_queue}"
         f"Не работают: {dead_count}"
     )
 
@@ -1572,13 +1566,24 @@ def slava_diagnostics(current):
     """Keep the test report small and omit account, chat, raw UI and transport logs."""
     data = {k: current[k] for k in ("state", "in_world", "tutorial_task", "tutorial", "frozen",
                                     "checkpoint", "race_checkpoint") if k in current}
+    progress = current.get("route_progress")
+    if isinstance(progress, dict):
+        data["route_progress"] = {key: progress[key] for key in ("path", "point", "total", "reached")
+                                  if key in progress}
     gift = current.get("tutorial_gift")
     work = current.get("tutorial_work")
     if isinstance(work, dict) and work:
-        counts = ("recommended_octane", "fuel_liters", "fuel_cost", "mine_start", "mine_target",
+        counts = ("recommended_octane", "fuel_liters", "fuel_cost", "fuel_requested_liters",
+                  "canister_candidates", "canister_distance_cm",
+                  *(f"canister_diag_{name}" for name in (
+                      "dialog_id", "dialog_style", "busy", "npc", "medkit", "vehicle_hint",
+                      "moving", "frozen", "pending", "object", "cm")), "canister_price", "canister_balance_before",
+                  "award_rubles", "award_xp", "license_days", "coupon_days", "verified_money_delta",
+                  "mine_start", "mine_target",
                   "mine_scale", "ore_delivered_kg", "shift_ore_kg", "shift_rubles")
-        flags = ("fuel_next_task", "fuel_canister_requested", "canister_next_task", "shop_repair_requested",
-                 "repair_next_task", "mine_job_requested", "mine_end_requested", "ore_task_seen")
+        flags = ("canister_gps_seen", "canister_pickup_sent", "canister_dialog_seen",
+                 "fuel_next_task", "fuel_canister_requested", "canister_next_task", "shop_repair_requested",
+                 "repair_next_task", "repair_hint_requested", "repair_hint_closed", "mine_job_requested", "mine_end_requested", "ore_task_seen", "owned_case_used")
         data["tutorial_work"] = {k: work[k] for k in counts
                                  if type(work.get(k)) is int and 0 <= work[k] < 10**8}
         data["tutorial_work"].update({k: True for k in flags if work.get(k) is True})
@@ -1600,12 +1605,20 @@ def slava_diagnostics(current):
                              if k in character}
     if current.get("test_timeline"):
         fields = ("unix_ms", "event", "state", "vehicle_id", "dispatched", "error", "sent",
-                  "markers", "vehicles", "candidates", "count", "path", "index")
+                  "markers", "vehicles", "candidates", "count", "path", "index", "attempt", "queued")
         story = [row for row in current["test_timeline"] if isinstance(row, dict)
-                 and str(row.get("event", "")).startswith(("car_", "shop_", "styling_", "route_", "story_"))]
+                 and str(row.get("event", "")).startswith(("car_", "shop_", "styling_", "route_", "story_", "kiosk_"))]
         data["case_events"] = sorted({row["event"] for row in story if row["event"] in SLAVA_CASE_EVENTS})
         data["test_timeline"] = [{k: row[k] for k in fields if k in row} for row in story[-12:]]
     return data
+
+
+def slava_money_verified(work, gift):
+    amount = work.get("verified_money_delta")
+    return (work.get("owned_case_used") is True and gift.get("stage") == "notified"
+            and type(amount) is int and amount > 0
+            and amount == work.get("award_rubles") == gift.get("rubles")
+            and "award_xp" in work and work["award_xp"] == gift.get("xp"))
 
 
 async def run_slava_test(shared, chat, ip, port, nick):
@@ -1637,8 +1650,10 @@ async def run_slava_test(shared, chat, ip, port, nick):
                 gift = current["tutorial_gift"]
             if current.get("tutorial_task"):
                 last_task = current["tutorial_task"]
-            if current.get("tutorial") not in (None, "waiting_quest"):
                 last_stage = current.get("tutorial")
+            elif (current.get("tutorial") in ("mine_progress", "mine_wait_input", "story_hint_failed")
+                  or str(current.get("tutorial")).startswith(("gift_", "story_call_", "story_hint_", "fuel_", "canister_"))):
+                last_stage = current["tutorial"]
             if current and (not snapshots or snapshots[-1]["status"] != current):
                 snapshots.append({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                                   "status": current})
@@ -1661,8 +1676,7 @@ async def run_slava_test(shared, chat, ip, port, nick):
                      "mode": "auto", "tutorial_enabled": True}
             shared["bots"][1] = entry
             loop = asyncio.get_running_loop()
-            entry_deadline = loop.time() + rakbot.SERVER_ENTRY_TIMEOUT_SEC
-            deadline = None
+            deadline = loop.time() + 1200
             last_progress_at = loop.time()
             previous_progress = None
             while True:
@@ -1674,14 +1688,19 @@ async def run_slava_test(shared, chat, ip, port, nick):
                     result = "process_exited"
                     break
                 stage = details.get("tutorial")
-                if stage in ("kiosk_hint_close_failed", "walk_failed", "interaction_failed", "kiosk_pickup_failed",
-                             "shop_med_failed", "styling_failed", "route_failed", "foot_failed", "car_entry_failed",
-                             "car_walk_failed", "car_hint_failed", "story_call_failed", "story_hint_failed",
-                             "route_transfer_timeout", "parking_interaction_failed", "engine_start_failed", "shop_drive_failed",
-                             "shop_call_failed", "shop_entry_failed"):
+                if stage in CANISTER_FAILURES or stage in (
+                        "kiosk_hint_close_failed", "walk_failed", "interaction_failed", "kiosk_pickup_failed",
+                        "shop_med_failed", "styling_failed", "route_failed", "foot_failed", "car_entry_failed",
+                        "car_walk_failed", "car_hint_failed", "story_call_failed", "story_call_timeout",
+                        "story_hint_failed", "story_missing_station_call", "route_transfer_timeout", "gift_blocked",
+                        "fuel_failed", "fuel_offer_expired", "fuel_insufficient_funds"):
                     result = stage
                     break
+                if stage == "gift_verified" and slava_money_verified(work, gift):
+                    result = "tutorial_money_verified"
+                    break
                 if (details.get("tutorial_gift", {}).get("stage") == "notified"
+                        and not str(stage).startswith("gift_")
                         and {"rubles", "xp", "level"} <= gift.keys()):
                     result = "gift_notifications_seen"
                     break
@@ -1689,23 +1708,15 @@ async def run_slava_test(shared, chat, ip, port, nick):
                 position = character.get("position")
                 rounded = tuple(round(v, 1) for v in position) if isinstance(position, (list, tuple)) and len(position) == 3 and all(type(v) in (int, float) and math.isfinite(v) for v in position) else None
                 progress = (details.get("state"), details.get("tutorial_task"), stage,
-                            rounded, character.get("sync"), character.get("interior"),
-                            details.get("tutorial_work"), details.get("tutorial_gift"))
+                            rounded, character.get("sync"), character.get("interior"), details.get("tutorial_gift"))
                 now = loop.time()
                 if progress != previous_progress:
                     previous_progress = progress
                     last_progress_at = now
-                if deadline is None:
-                    if details.get("state") in ("authenticated", "submitted") or world_evidence(details):
-                        deadline = now + 1200
-                        last_progress_at = now
-                    elif now >= entry_deadline:
-                        result = "entry_timeout"
-                        break
-                if deadline is not None and now >= deadline:
+                if now >= deadline:
                     break
                 idle_limit = 75 if details.get("tutorial_task") else 120
-                if deadline is not None and now - last_progress_at >= idle_limit:
+                if now - last_progress_at >= idle_limit:
                     result = (stage or "waiting_quest") + "_timeout"
                     break
                 await asyncio.sleep(1)
@@ -1731,14 +1742,18 @@ async def run_slava_test(shared, chat, ip, port, nick):
                   "reward_list_seen": "story_reward_list" in observed,
                   "tutorial_gift": gift,
                   "tutorial_work": work,
-                  "reward_verified": False,
+                  "reward_verified": slava_money_verified(work, gift),
+                  "reward_scope": "tutorial_money_only",
                   "started_at": started, "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                   "result": result, "snapshots": snapshots}
         document = BytesIO(json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8"))
         stage = (last_failure or {}).get("stage") or last_stage or "нет данных"
         world = "подтверждён" if entered_world else "не подтверждён"
         reward = "Начисление награды не подтверждено."
-        if gift.get("stage") == "notified":
+        if report["reward_verified"]:
+            reward = (f"Баланс вырос на {work['verified_money_delta']} руб. по итогам обучения. "
+                      "Зачисление предметов не проверено.")
+        elif gift.get("stage") == "notified":
             notices = [f"{gift[key]} {label}" for key, label in
                        (("rubles", "руб."), ("level", "ур."), ("xp", "ед. опыта")) if key in gift]
             reward = "Сервер сообщил о выдаче в «Добычу»."
@@ -1746,8 +1761,32 @@ async def run_slava_test(shared, chat, ip, port, nick):
                 reward += " Последующие уведомления — " + ", ".join(notices) + "."
             reward += " Изменение инвентаря не проверено."
         receipts = []
+        if stage == "mine_wait_input":
+            receipts.append("Шахта ожидает ввод. Клиент без экрана не видит положение метки шкалы.")
         if "fuel_liters" in work and "fuel_cost" in work:
             receipts.append(f"АЗС — {work['fuel_liters']} л за {work['fuel_cost']} руб.")
+        elif "fuel_requested_liters" in work:
+            receipts.append(f"Запрошено {work['fuel_requested_liters']} л, квитанции АЗС нет")
+        if stage in CANISTER_FAILURES:
+            receipts.append(CANISTER_FAILURES[stage])
+        if work.get("fuel_canister_requested"):
+            receipts.append("Канистра — " + ("получено задание на магазин" if work.get("canister_next_task")
+                                             else "запрошена покупка"))
+            if "canister_price" in work and "canister_balance_before" in work:
+                receipts.append(f"Цена в окне {work['canister_price']} руб., "
+                                f"баланс до ответа {work['canister_balance_before']} руб.")
+        elif "canister_candidates" in work:
+            line = f"Канистра — подходящих пикапов {work['canister_candidates']}"
+            if "canister_distance_cm" in work:
+                line += f", расстояние {work['canister_distance_cm']} см"
+            if work.get("canister_pickup_sent"):
+                line += ", взаимодействие запрошено"
+            receipts.append(line)
+        if work.get("shop_repair_requested"):
+            receipts.append("Ремкомплект — " + ("получено задание на выход" if work.get("repair_next_task")
+                                               else "запрошена покупка"))
+        if work.get("repair_hint_closed"):
+            receipts.append("Подсказка ремкомплекта закрыта")
         if "ore_delivered_kg" in work:
             receipts.append(f"На ленту сдано {work['ore_delivered_kg']} кг")
         if "shift_rubles" in work:
@@ -2036,8 +2075,7 @@ async def run_cbt2_upgrade_test(shared, chat, ip: str, port: int, nick: str, pas
             }
             shared["bots"][1] = entry
             loop = asyncio.get_running_loop()
-            entry_deadline = loop.time() + rakbot.SERVER_ENTRY_TIMEOUT_SEC
-            deadline = None
+            deadline = loop.time() + (900.0 if money_transfer else 300.0)
             while not shared.get("stop_launch"):
                 details = read_status(entry)
                 capture(details)
@@ -2075,16 +2113,7 @@ async def run_cbt2_upgrade_test(shared, chat, ip: str, port: int, nick: str, pas
                     )
                     result = f"dropped:{auth_state}"
                     break
-                now = loop.time()
-                if deadline is None:
-                    if auth_state in ("authenticated", "submitted") or world_evidence(details):
-                        deadline = now + (900.0 if money_transfer else 300.0)
-                    elif now >= entry_deadline:
-                        fall_stage = auth_state
-                        fall_reason = f"превышено время ожидания входа ({rakbot.SERVER_ENTRY_TIMEOUT_SEC:.0f} сек.)"
-                        result = "entry_timeout"
-                        break
-                if deadline is not None and now >= deadline:
+                if loop.time() >= deadline:
                     fall_stage = (transfer_info.get("state") if money_transfer else None) or cbt2_info.get("stage_label") or cbt_state or auth_state
                     limit_sec = 900 if money_transfer else 300
                     fall_reason = f"превышен лимит времени теста ({limit_sec} сек.)"
@@ -2548,8 +2577,8 @@ async def run_dodge_farmer(shared, runner: dict) -> None:
 
                 loop = asyncio.get_running_loop()
                 started_mono = loop.time()
-                auth_deadline = started_mono + rakbot.SERVER_ENTRY_TIMEOUT_SEC
-                full_deadline = None
+                auth_deadline = started_mono + 45.0
+                full_deadline = started_mono + 150.0
 
                 while not runner["stop"] and process.poll() is None:
                     st_info = read_state_info(entry)
@@ -2558,7 +2587,6 @@ async def run_dodge_farmer(shared, runner: dict) -> None:
                         state in ("authenticated", "submitted") or world_evidence(st_info)
                     ):
                         account_registered = True
-                        full_deadline = loop.time() + 150.0
                         runner["registered_count"] += 1
                         await publish_status(force=True)
 
@@ -2576,7 +2604,7 @@ async def run_dodge_farmer(shared, runner: dict) -> None:
                     if not account_registered and now_loop >= auth_deadline:
                         transient_drop = True
                         break
-                    if full_deadline is not None and now_loop >= full_deadline:
+                    if now_loop >= full_deadline:
                         break
                     await publish_status(force=False)
                     await asyncio.sleep(0.2)
@@ -2718,7 +2746,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                 publish_busy = False
 
     try:
-        pending = LocalWaveQueue(accounts, concurrency) if concurrency > 1 else list(accounts)
+        pending = list(accounts)
         number = 0
         shared["batch_pending_count"] = len(pending)
         shared["batch_connecting_count"] = 0
@@ -2729,12 +2757,6 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
             fatal_stop_header = None
             queue_done_published = False
             wave_index = 0
-            loop = asyncio.get_running_loop()
-            shared["batch_waiting_waves"] = 0
-
-            def _stage_local_wave(now):
-                pending.stage(now)
-                shared["batch_waiting_waves"] = pending.waiting
 
             def _scan_dropped_entered_bots() -> int:
                 nonlocal queue_done_published
@@ -2833,10 +2855,9 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                     }
                     entries[my_num] = entry
                     loop = asyncio.get_running_loop()
-                    deadline = loop.time() + rakbot.SERVER_ENTRY_TIMEOUT_SEC
+                    deadline = loop.time() + 65.0
                     auth_since = None
                     while not shared["stop_launch"] and process.poll() is None:
-                        _stage_local_wave(loop.time())
                         await publish(
                             f"🚀 Партия #{wave_no} ({wave_stats['entered']}/{wave_total} зашли 100%, ждём {len(active_connects)}): "
                             + ", ".join(f"#{n} {nk}" for n, nk in sorted(active_connects.items())),
@@ -2920,23 +2941,9 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                     break
 
                 if pending:
-                    # Only the local FIFO can advance while the current wave is busy.
-                    # The single consumer still waits for every worker in that wave.
-                    while not shared["stop_launch"]:
-                        now = loop.time()
-                        _stage_local_wave(now)
-                        wave_batch = pending.take(now)
-                        if wave_batch is not None:
-                            shared["batch_waiting_waves"] = pending.waiting
-                            break
-                        remaining = pending.delay(now)
-                        await publish(
-                            f"⏳ До следующей партии не менее {math.ceil(remaining)} сек.",
-                            force=False,
-                        )
-                        await asyncio.sleep(min(0.25, remaining))
-                    if shared["stop_launch"]:
-                        break
+                    wave_batch = []
+                    while pending and len(wave_batch) < concurrency:
+                        wave_batch.append(pending.pop(0))
                     wave_index += 1
                     shared["batch_pending_count"] = len(pending)
                     shared["batch_queue_settled"] = False
@@ -2947,7 +2954,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                         )
                         for idx, item_head in enumerate(wave_batch)
                     ]
-                    # Locally queued waves never create additional connection workers.
+                    # Strictly wait until ALL bots in this wave of 5 enter 100% (or finish) before launching next wave!
                     await asyncio.gather(*wave_tasks, return_exceptions=True)
 
                     if shared["stop_launch"] or fatal_stop_header is not None:
@@ -2963,7 +2970,18 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                             CBT2_WAVE_MAX_BACKOFF_SEC,
                             CBT2_WAVE_COOLDOWN_SEC + (drops * 1.5 if drops > 0 else 0.0),
                         )
-                        pending.defer_until(loop.time() + cooldown)
+                        cd_deadline = asyncio.get_running_loop().time() + cooldown
+                        cd_reason = (
+                            f"⏳ Анти-флуд пауза {cooldown:.1f} сек. после партии #{wave_index} (переподключений: {drops})…"
+                            if drops > 0
+                            else f"⏳ Пауза {cooldown:.1f} сек. после партии #{wave_index} ({wave_stats['entered']}/{len(wave_batch)} зашли 100%)…"
+                        )
+                        await publish(cd_reason, force=False)
+                        while not shared["stop_launch"]:
+                            rem = cd_deadline - asyncio.get_running_loop().time()
+                            if rem <= 0:
+                                break
+                            await asyncio.sleep(min(0.25, rem))
                     continue
 
                 shared["batch_pending_count"] = 0
@@ -3104,7 +3122,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                          "mode": launch_mode, "password": password, "tutorial_enabled": tutorial,
                          "launch_pending": True}
                 entries[number] = entry
-                deadline = asyncio.get_running_loop().time() + rakbot.SERVER_ENTRY_TIMEOUT_SEC
+                deadline = asyncio.get_running_loop().time() + 60
                 while not shared["stop_launch"] and process.poll() is None:
                     await publish(f"Подключение бота #{number} — {nick}")
                     state = read_state(entry)
@@ -3130,7 +3148,6 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
         logging.getLogger(__name__).error("Batch launch failed: %s", type(exc).__name__)
         await publish("Ошибка очереди запуска")
     finally:
-        shared.pop("batch_waiting_waves", None)
         shared["batch_pending_count"] = 0
         shared["batch_connecting_count"] = 0
         shared["batch_queue_settled"] = True
@@ -3314,7 +3331,7 @@ async def run_nick_check(shared, chat, ip, port, nicks, proxy, progress):
                 entry = {"process": process, "status": status, "nick": nick,
                          "endpoint": f"{ip}:{port}", "proxy": bool(proxy), "mode": "check"}
                 entries[number] = entry
-                deadline = asyncio.get_running_loop().time() + rakbot.SERVER_ENTRY_TIMEOUT_SEC
+                deadline = asyncio.get_running_loop().time() + 90
                 scan = {}
                 while process.poll() is None and asyncio.get_running_loop().time() < deadline \
                         and not shared["stop_launch"]:
@@ -3500,7 +3517,7 @@ async def run_secret(shared, chat, ip, port, nick, code, proxy, progress, method
                      "endpoint": f"{ip}:{port}", "proxy": bool(proxy), "mode": "secret",
                      "attempt": attempt}
             entries[1] = entry
-            deadline = asyncio.get_running_loop().time() + rakbot.SERVER_ENTRY_TIMEOUT_SEC
+            deadline = asyncio.get_running_loop().time() + 180
             scan = {}
             while process.poll() is None and asyncio.get_running_loop().time() < deadline \
                     and not shared["stop_launch"]:
@@ -3699,39 +3716,6 @@ def tutorial_summary(details, enabled):
         "car_wait_sync": "⏳ Ожидание пешей синхронизации",
         "car_wait_unfreeze": "⏳ Ожидание разморозки",
         "car_wait_dialog": "⏳ Ожидание закрытия диалога",
-        "car_wait_exit": "⏳ Ожидание выхода на улицу перед посадкой",
-        "car_seated": "🚗 Посадка подтверждена, ждём новое задание",
-        "story_call_answered": "📞 Ответ на звонок Дяди Славы отправлен",
-        "story_call_failed": "⚠️ Не удалось ответить на звонок Дяди Славы",
-        "story_hint_wait": "⏳ Открыта подсказка к заданию",
-        "story_hint_closed": "✅ Отправлен запрос на закрытие подсказки",
-        "story_hint_failed": "⚠️ Не удалось закрыть подсказку",
-        "shop_repair_menu_requested": "🛒 Ожидание нового меню для покупки ремкомплекта",
-        "fuel_wait_input": "⛽ Открыто меню АЗС, нужна ручная заправка",
-        "mine_progress": "⛏ Появилась шкала добычи руды",
-        "mine_wait_input": "⛏ Для добычи руды требуется действие в мини-игре",
-        "route_dispatched": "🧭 Движение к следующей точке маршрута запрошено",
-        "route_moving": "🧭 Движение по маршруту",
-        "route_wait_checkpoint": "⏳ Ожидание новой точки маршрута",
-        "route_wait_next": "⏳ Ожидание следующей точки или задания",
-        "route_wait_nearby": "⏳ Точка маршрута слишком далеко или на другой высоте",
-        "route_wait_control": "⏳ Ожидание управления на маршруте",
-        "route_wait_driver": "⏳ Ожидание подтверждения посадки за руль",
-        "route_wait_park": "🅿️ Ожидание остановки машины",
-        "route_wait_exit": "🚶 Запрошен выход из машины",
-        "route_skip_requested": "⏳ Отправлен запрос на пропуск поездки",
-        "route_wait_transfer": "⏳ Конец записи, ждём следующую точку или участок",
-        "route_transfer_timeout": "⚠️ Переход к следующему участку не подтверждён",
-        "route_failed": "⚠️ Движение по маршруту прервано",
-        "foot_wait_park": "🅿️ Ожидание остановки перед выходом",
-        "foot_wait_exit": "🚶 Ожидание выхода из машины",
-        "foot_wait_control": "⏳ Ожидание управления персонажем",
-        "foot_wait_checkpoint": "⏳ Ожидание пешей точки текущего задания",
-        "foot_wait_nearby": "⏳ Пешая точка слишком далеко или на другой высоте",
-        "foot_wait_next": "⏳ Ожидание следующей пешей точки",
-        "foot_dispatched": "🚶 Запрошен переход к точке задания",
-        "foot_wait_quest": "⏳ Ответ отправлен, ждём смену задания",
-        "foot_failed": "⚠️ Ошибка пешего этапа",
         "engine_wait_prompt": "⏳ Ожидание уведомления о запуске двигателя",
         "engine_wait_driver": "⏳ Ожидание состояния водителя",
         "engine_wait_npc": "⏳ Ожидание закрытия NPC",
@@ -3776,6 +3760,53 @@ def tutorial_summary(details, enabled):
         "styling_exit": "🚗 Автоматический выезд из гаража",
         "styling_after_call": "📞 Звонок Дяди Славы после покраски",
         "styling_failed": "⚠️ Поездка в стайлинг-центр остановлена",
+        "route_dispatched": "🚗 Выбрана следующая точка маршрута",
+        "route_moving": "🚗 В пути",
+        "route_wait_control": "⏳ Ожидание управления автомобилем на улице",
+        "route_wait_driver": "⏳ Ожидание подтверждения посадки за руль",
+        "route_wait_checkpoint": "⏳ Вне маршрута, ожидается однозначная контрольная точка",
+        "route_wait_next": "⏳ Контрольная точка пройдена, ждём следующую",
+        "route_wait_nearby": "⏳ Цель слишком далеко или на другой высоте",
+        "route_wait_dialog": "⏳ Движение приостановлено из-за диалога",
+        "route_wait_fuel_task": "⛽ У колонки, ждём задание «Заправить автомобиль»",
+        "route_wait_park": "⏳ Ожидание полной остановки",
+        "route_wait_exit": "⏳ Ожидание выхода из машины",
+        "route_skip_requested": "⏳ Запрошен пропуск поездки",
+        "route_wait_transfer": "⏳ Ожидание перемещения после пропуска поездки",
+        "route_transfer_timeout": "⚠️ Перемещение не подтверждено",
+        "route_failed": "⚠️ Движение прервано или точка не достигнута",
+        "route_wait_slava_call": "📞 Ждём звонок Дяди Славы",
+        "route_wait_offer": "⏳ Ждём предложение пропустить поездку",
+        "route_stopping": "🚗 Останавливаемся перед подтверждением пропуска",
+        "mine_progress": "⛏ Идёт раскопка руды",
+        "mine_wait_input": "⛏ Нужен ввод на шкале добычи",
+        "story_call_answered": "📞 Ответ на звонок Славы отправлен",
+        "story_call_listening": "📞 Слушаем реплику Славы",
+        "story_call_wait_line": "📞 Ждём реплику Славы",
+        "story_call_line_sent": "📞 Завершение реплики отправлено",
+        "story_call_wait_task": "📞 Разговор завершён, ждём следующее задание",
+        "story_call_timeout": "⚠️ Нет продолжения звонка Славы",
+        "story_call_failed": "⚠️ Не удалось продолжить звонок Славы",
+        "story_missing_station_call": "⚠️ Нет подтверждения разговора со Славой на АЗС",
+        "canister_wait_gps": "⏳ Задание получено, ждём GPS-метку канистры",
+        "canister_wait_purchase": "⏳ Выбрано «Да», ждём задание на вход в 24/7",
+        "canister_wait_contact": "⏳ Проверяем положение у канистры",
+        **{key: "⚠️ " + text for key, text in CANISTER_FAILURES.items()},
+        "story_wait_pickup": "⏳ Ожидание объекта задания у метки",
+        "story_pickup_sent": "⏳ Взаимодействие запрошено, ждём ответа",
+        "shop_repair_menu_requested": "🛠 Ждём меню магазина для покупки ремкомплекта",
+        "foot_wait_quest": "⏳ Ожидание смены задания",
+        "foot_wait_checkpoint": "⏳ Ожидание пешей контрольной точки",
+        "story_hint_wait_close": "⏳ Ожидание закрытия подсказки ремкомплекта сервером",
+        "story_hint_wait": "⏳ Ожидание закрытия подсказки",
+        "story_hint_closed": "⏳ Запрошено закрытие подсказки",
+        "story_hint_failed": "⚠️ Не удалось закрыть подсказку",
+        "fuel_wait_input": "⛽ Ожидание параметров заправки",
+        "fuel_wait_station": "⛽ Ожидание остановки машины у колонки",
+        "fuel_wait_receipt": "⛽ Запрос отправлен, ждём квитанцию",
+        "fuel_insufficient_funds": "⚠️ Не хватает игровых денег на заправку",
+        "fuel_offer_expired": "⚠️ Параметры заправки устарели",
+        "fuel_failed": "⚠️ Ошибка запроса заправки",
         "engine_start_failed": "⚠️ Ошибка подтверждения запуска двигателя",
         "car_hint_wait": "⏳ Закрытие обучения посадке в авто",
         "car_hint_failed": "⚠️ Не закрылась подсказка о посадке",
@@ -3800,6 +3831,16 @@ def tutorial_summary(details, enabled):
     if task:
         lines.append("Задание: " + str(task)[:300])
     lines.append("Этап: " + action)
+    if state in ("canister_wait_contact", "story_wait_pickup", "story_pickup_sent") or state in CANISTER_FAILURES:
+        work = details.get("tutorial_work") or {}
+        if "canister_candidates" in work and (state in CANISTER_FAILURES or "канистр" in str(task).casefold()):
+            line = f"Подходящих пикапов канистры — {work['canister_candidates']}"
+            if "canister_distance_cm" in work:
+                line += f" · до канистры {work['canister_distance_cm']} см"
+            lines.append(line)
+    route = details.get("route_progress")
+    if enabled and (progress := progress_text(route)):
+        lines.append(progress)
     if enabled:
         refs = details.get("story_reference") or []
         if refs:
@@ -3808,7 +3849,10 @@ def tutorial_summary(details, enabled):
                 for item in refs[:3]))
     trace = details.get("tutorial_trace") or []
     if enabled and trace:
-        lines.append("Последнее событие: " + " ".join(str(trace[-1]).split())[:250])
+        event = " ".join(str(trace[-1]).split())[:250]
+        if event == "Движение завершено: arrived" and route:
+            event = "Достигнута точка маршрута"
+        lines.append("Последнее событие: " + event)
     return "\n".join(lines)
 
 
@@ -3923,7 +3967,7 @@ def format_status(number, entry):
     if isinstance(failure, dict):
         lines.append(f"Ошибка: {failure.get('stage', '?')} — {failure.get('reason', '?')}"[:350])
     if entry.get("launch_timeout"):
-        lines.append(f"Превышено время ожидания входа ({rakbot.SERVER_ENTRY_TIMEOUT_SEC:.0f} сек.)")
+        lines.append("Превышено время ожидания входа (60 сек.)")
     if entry.get("mode") in ("check", "secret"):
         summary = scan_summary(details, entry)
         if summary:
@@ -4554,9 +4598,13 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if entry is None:
                 await show_screen(update, "Бот не найден.", reply_markup=menu())
                 return
-            trace = read_status(entry).get("tutorial_trace") or []
+            current = read_status(entry)
+            trace = current.get("tutorial_trace") or []
             body = "\n".join(str(line) for line in trace) or "Этапы пока не получены."
-            await show_long_screen(update, "📋 Дядя Слава — этапы", body, bot_keyboard(context, int(parts[2]), entry))
+            title = "📋 Дядя Слава — этапы"
+            if progress := progress_text(current.get("route_progress")):
+                title += "\n" + progress
+            await show_long_screen(update, title, body, bot_keyboard(context, int(parts[2]), entry))
         elif parts[3] == "cbt2_logs" and len(parts) == 4:
             entry = selected_bot(context, context.args)
             if entry is None:

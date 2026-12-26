@@ -1,10 +1,40 @@
-"""Movement and interactions for authorized tutorial tests."""
+"""First 24/7 drive, sampled from the 74-byte position candidates in
+PCAPdroid_13_дек._21_30_47.pcap, elapsed 85.978–140.9 seconds.
+Only used by the existing authorized tutorial test mode; no network I/O here.
+The recorded endpoint is the parking place outside the shop, not its interior.
+"""
 import math
 import re
 from tutorial import normalize
-from story_paths import POINTS
 
-FIRST_SHOP_ROUTE = POINTS["first_shop"]
+FIRST_SHOP_ROUTE = (
+    (2750.61, -2419.57, 20.90),
+    (2775.58, -2382.48, 21.03),
+    (2785.22, -2353.32, 20.56),
+    (2789.13, -2329.34, 19.20),
+    (2790.83, -2260.66, 18.02),
+    (2791.39, -2181.82, 18.01),
+    (2784.76, -2162.64, 18.00),
+    (2770.66, -2149.17, 18.48),
+    (2759.98, -2144.90, 19.26),
+    (2749.26, -2143.87, 20.23),
+    (2719.00, -2148.43, 21.01),
+    (2674.66, -2145.68, 21.07),
+    (2604.15, -2150.76, 21.02),
+    (2523.55, -2150.95, 21.02),
+    (2442.08, -2151.11, 21.03),
+    (2354.81, -2151.28, 21.03),
+    (2267.76, -2151.43, 21.04),
+    (2249.70, -2148.57, 21.04),
+    (2237.06, -2139.44, 21.03),
+    (2230.60, -2129.43, 21.04),
+    (2228.96, -2121.99, 21.03),
+    (2237.89, -2093.10, 21.04),
+    (2239.42, -2078.17, 21.03),
+    (2268.62, -2030.94, 21.07),
+    (2299.14, -1947.53, 21.05),
+    (2307.31, -1918.29, 21.04),
+)
 
 
 def first_shop_task(task):
@@ -15,9 +45,8 @@ def first_shop_task(task):
 
 
 # The call is visible at about 01:24 of 39074.mp4, near (2237,-2096,21).
-# Match the recorded turn rather than a fixed index in a particular sampling.
-CALL_GATE_INDEX = min(range(len(FIRST_SHOP_ROUTE)),
-                      key=lambda i: math.dist(FIRST_SHOP_ROUTE[i], (2237, -2096, 21)))
+# Point 22 is the closest sampled route point; live call events take precedence.
+CALL_GATE_INDEX = 21
 # Decoded and checksum-validated original capture: 135.751s, interface
 # 114, {"c":1}, reliable (2), NOT reliable-ordered (3).
 CALL_LINE_FINISHED = {"c": 1}
@@ -150,8 +179,13 @@ class FirstShopDrive:
         return self.index == len(FIRST_SHOP_ROUTE)
 
 
-FIRST_SHOP_FOOT_ROUTE = POINTS["first_door"]
-FIRST_SHOP_ENTRANCE = FIRST_SHOP_FOOT_ROUTE[-1]
+# Last outdoor on-foot candidate before the interior transition at 145s.
+FIRST_SHOP_ENTRANCE = (2310.625, -1911.559448, 22.008751)
+FIRST_SHOP_FOOT_ROUTE = (
+    (2305.692871, -1917.777710, 21.852501),
+    (2307.830811, -1913.868652, 21.852501),
+    FIRST_SHOP_ENTRANCE,
+)
 
 
 def first_shop_entry_task(task):

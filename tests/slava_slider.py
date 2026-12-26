@@ -82,6 +82,11 @@ if __name__ == "__main__":
     import sys
     from dataclasses import asdict
 
+    from pathlib import Path
+
+    if sys.argv[1:] not in ([], ["--story"]):
+        raise SystemExit("usage: slava_slider.py [--story]")
+    samples = []
     slider = Slider()
     index = 0
     while frame := sys.stdin.buffer.read(FRAME_BYTES):
@@ -89,6 +94,19 @@ if __name__ == "__main__":
             raise SystemExit("incomplete RGB24 frame")
         hit = slider.observe(frame)
         if hit:
+            samples.append((hit.left, hit.marker, hit.right))
             print(json.dumps({"frame": index, "seconds": round(index/15, 3), **asdict(hit)}))
         index += 1
     print(json.dumps({"frames_checked": index}))
+
+    if sys.argv[1:] == ["--story"]:
+        if len(samples) != 2:
+            raise SystemExit(f"expected two separate mining windows, found {len(samples)}")
+        sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
+        import unittest
+        from test_story_qa import StoryQA
+
+        story = StoryQA("test_full_story")
+        story.slider_samples = samples
+        result = unittest.TextTestRunner().run(story)
+        sys.exit(0 if result.wasSuccessful() else 1)

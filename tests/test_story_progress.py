@@ -110,3 +110,100 @@ class StoryProgressTests(unittest.TestCase):
             self.p.notification("{FFFFFF}Получен {85D359}3 {FFFFFF}уровень!")
             self.p.notification("{ffffff}Получено {f7c626}18 {ffffff}ед. опыта")
         self.assertEqual(self.p.snapshot(), {"stage": "notified", "rubles": 123, "level": 3, "xp": 18})
+
+
+class LateCallTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import Mock
+        self.session = Mock()
+        self.p = StoryProgress()
+
+    def answer(self, task):
+        self.p.quest(task)
+        self.p.hide(0)
+        self.p.observe_call(CALL, 1)
+        self.assertEqual(self.p.take_call(1), 7)
+
+    def test_all_five_calls_use_current_subtitles_once(self):
+        calls = (
+            ("Отъехать от заправки", ("Алло! Ну что, на месте?", "Тогда канистру прикупи,",
+                                    "А, и ремонтный набор не забудь!")),
+            ("Сесть в автомобиль", ("Алло! Слушай, а как у тебя с деньгами?", "Вот что, если хочешь заработать")),
+            ("Отправиться в Арзамас", ("Алло! Там на шахте мой приятель работает.",
+                                       "Если что, он тебя всегда пристроит", "Хороший бригадир,")),
+            ("Выйти из шахты", ("Алло! Ну как, ручонки с коленками", "Ладно, возвращайся,")),
+            ("Сесть в автомобиль", ("Алло! Учти, что работы у нас разной много.",
+                                   "Да и где потратить заработанное", "Хочешь тебе — машина,")),
+        )
+        for task, lines in calls:
+            self.answer(task)
+            for i, line in enumerate(lines):
+                data = dict(o=1, t="Дядя Слава: " + line, d=3)
+                now = 2 + i * 4
+                self.p.observe_line(data, now)
+                self.p.observe_line(data, now + 1)
+                self.assertEqual(self.p.call_tick(self.session, now + 2.9), "story_call_listening")
+                self.assertEqual(self.p.call_tick(self.session, now + 3), "story_call_line_sent")
+                self.p.observe_line(data, now + 3)
+                self.assertNotEqual(self.p.call_tick(self.session, now + 3.1), "story_call_line_sent")
+            self.assertEqual(self.p.call_tick(self.session, 20), "story_call_wait_task")
+        self.assertEqual(self.session.send_json.call_count, 13)
+
+    def test_missing_unknown_out_of_order_or_closed_line_never_advances(self):
+        first = dict(o=1, t="Дядя Слава: Алло! Ну что, на месте?", d=4)
+        self.p.observe_line(first, 0)
+        self.answer("Отъехать от заправки")
+        for data in (dict(first, t="Дядя Слава: Тогда канистру прикупи"), dict(first, t="Другой"),
+                     dict(first, d=True), dict(first, d=float('nan')), dict(first, d=-1)):
+            self.p.observe_line(data, 2)
+            self.assertEqual(self.p.call_tick(self.session, 6), "story_call_wait_line")
+        self.p.observe_line(first, 7)
+        self.p.observe_line({"c": 1}, 8)
+        self.assertEqual(self.p.call_tick(self.session, 12), "story_call_wait_line")
+        self.assertEqual(self.p.call_tick(self.session, 31), "story_call_timeout")
+        self.session.send_json.assert_not_called()
+
+    def test_station_final_line_closed_after_its_duration_between_ticks(self):
+        self.answer("Отъехать от заправки")
+        for i, line in enumerate(("Алло! Ну что, на месте?", "Тогда канистру прикупи",
+                                  "А, и ремонтный набор не забудь")):
+            now = 2 + i * 4
+            self.p.observe_line(dict(o=1, t="Дядя Слава: " + line, d=3), now)
+            if i == 2:
+                self.p.observe_line({"c": 1}, now + 3.01)
+                self.assertFalse(self.p.station_call_complete(now + 3.02))
+            self.assertEqual(self.p.call_tick(self.session, now + 3.1), "story_call_line_sent")
+        self.assertTrue(self.p.station_call_complete(15))
+        self.assertEqual(self.session.send_json.call_count, 3)
+
+    def test_station_call_needs_three_successful_lines_before_deadline(self):
+        self.answer("Отъехать от заправки")
+        self.assertFalse(self.p.station_call_active(1))
+        for i, line in enumerate(("Алло! Ну что, на месте?", "Тогда канистру прикупи",
+                                  "А, и ремонтный набор не забудь")):
+            now = 2 + i * 4
+            self.p.observe_line(dict(o=1, t="Дядя Слава: " + line, d=3), now)
+            self.assertTrue(self.p.station_call_active(now))
+            self.assertFalse(self.p.station_call_complete(now))
+            self.assertEqual(self.p.call_tick(self.session, now + 3), "story_call_line_sent")
+        self.assertTrue(self.p.station_call_complete(15))
+        self.assertFalse(self.p.station_call_complete(31))
+        self.p.quest("Купить канистру с бензином")
+        self.assertFalse(self.p.station_call_complete(16))
+
+    def test_rejected_last_line_does_not_unlock_canister(self):
+        self.answer("Отъехать от заправки")
+        self.session.send_json.side_effect = [True, True, False]
+        for now, line in enumerate(("Алло! Ну что, на месте?", "Тогда канистру прикупи",
+                                     "А, и ремонтный набор не забудь"), 2):
+            self.p.observe_line(dict(o=1, t="Дядя Слава: " + line, d=1), now)
+            state = self.p.call_tick(self.session, now + 1)
+        self.assertEqual(state, "story_call_failed")
+        self.assertFalse(self.p.station_call_complete(6))
+
+    def test_new_task_cancels_pending_line(self):
+        self.answer("Отъехать от заправки")
+        self.p.observe_line(dict(o=1, t="Дядя Слава: Алло! Ну что, на месте?", d=5), 2)
+        self.p.quest("Купить канистру с бензином")
+        self.assertIsNone(self.p.call_tick(self.session, 10))
+        self.session.send_json.assert_not_called()

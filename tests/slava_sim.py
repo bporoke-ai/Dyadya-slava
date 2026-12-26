@@ -14,6 +14,8 @@ class Inventory:
     canisters: int = 0
     # A receipt is also the inventory entry. There is only one case per pupil.
     rewards: dict[str, str] = field(default_factory=dict)
+    # Fictional budget for the canister only. Other purchases aren't priced here.
+    rubles: int = 1000
 
     def credit(self, receipt, item):
         self.rewards.setdefault(receipt, item)
@@ -33,14 +35,20 @@ class Tutorial:
     """One tick consumes one event or one idle interval, even for stale input."""
     LIMIT = 3
     RECEIPT = 'training-case-1'
+    CANISTER_PRICE = 500
     # Local prerequisites for otherwise coarse replay steps.
     PREREQUISITES = {
         'interact_first_shop': ('medkit_bought', 'medkit_used'),
-        'complete_fuel_task': ('refueled', 'left_station', 'call_finished', 'canister_task', 'canister_bought'),
+        'complete_fuel_task': ('refueled', 'left_station', 'station_call_answered', 'exited_car',
+                               'call_finished', 'canister_task', 'walking_to_pump', 'canister_pickup',
+                               'canister_bought'),
         'interact_second_shop': ('repair_kit_bought',),
+        'drive_to_call': ('shop_call_finished',),
+        'drive_to_mine': ('road_call_finished', 'skip_offered', 'stopped', 'skip_accepted', 'transferred'),
         'change_uniform': ('foreman_tour_finished',),
         'mine_ore': ('slider_first', 'slider_second'),
         'quit_and_return_uniform': ('foreman_quit_accepted',),
+        'drive_to_slava': ('return_call_finished', 'skip_offered', 'stopped', 'skip_accepted', 'transferred'),
     }
 
     def __init__(self):
@@ -69,6 +77,8 @@ class Tutorial:
         # Model the phone call between the first shop exit and boarding.
         if self.action == 'enter_vehicle' and STEPS[self.step - 1].action == 'leave_first_shop':
             self.prerequisites.append('call_finished')
+        if self.action == 'enter_vehicle' and STEPS[self.step - 1].action == 'leave_mine':
+            self.prerequisites.append('mine_exit_call_finished')
 
     @property
     def phase(self):
@@ -118,6 +128,10 @@ class Tutorial:
             matches = bool(event.vehicle)
         if matches and expected == 'seated':
             matches = self.vehicle is not None and event.vehicle == self.vehicle
+        if matches and expected in ('skip_offered', 'stopped', 'skip_accepted', 'transferred'):
+            matches = self.seated
+        if matches and expected == 'ore_delivered':
+            matches = self.inventory.uniform and self.inventory.ore == 1
         if matches and expected == 'refueled':
             matches = (self.seated and type(event.liters) is int
                        and 0 < event.liters <= self.capacity - self.fuel_liters)
@@ -145,6 +159,10 @@ class Tutorial:
             return True
 
         if self.prerequisites:
+            if expected == 'canister_bought' and self.inventory.rubles < self.CANISTER_PRICE:
+                self._stop(f'insufficient funds for canister: balance={self.inventory.rubles} '
+                           f'price={self.CANISTER_PRICE}')
+                return False
             item = self.prerequisites.pop(0)
             if item == 'medkit_bought':
                 self.inventory.medkits += 1
@@ -152,7 +170,10 @@ class Tutorial:
                 self.inventory.medkits -= 1
             elif item == 'repair_kit_bought':
                 self.inventory.repair_kits += 1
+            elif item == 'exited_car':
+                self.seated = False
             elif item == 'canister_bought':
+                self.inventory.rubles -= self.CANISTER_PRICE
                 self.inventory.canisters += 1
             elif item == 'refueled':
                 self.fuel_liters += event.liters

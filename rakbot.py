@@ -30,8 +30,8 @@ from story_reference import reference_matches
 import story_live
 import story_dialogs
 from story_progress import StoryProgress
-from story_paths import PathFollower
-from story_work import TutorialWork
+from story_paths import PathFollower, active_progress, progress_text
+from story_work import CANISTER, CANISTER_FAILURES, TutorialWork
 import story_route
 import story_medkit
 import story_styling
@@ -83,24 +83,31 @@ def reset_global_chat_pace() -> None:
         _NEXT_GLOBAL_CHAT_AT = 0.0
 
 
-SERVER_ENTRY_TIMEOUT_SEC = 600.0
+CBT2_INIT_GAME_TIMEOUT = 45.0
 
 
-def configure_server_entry_timeout(session, log_fn=None):
-    """Use the same handshake and server-silence limit for every endpoint."""
+def extend_cbt2_init_game_timeout(session, log_fn=None):
+    """Allow CBT2 servers extra time to send INIT_GAME after CLIENT_JOIN."""
+    if not brversion.is_version_endpoint(session.server_ip, session.server_port):
+        return False
+    old_timeout = session._handshake_stage_timeout
+    old_reason = session._handshake_timeout_reason
+
     def timeout_for(stage):
-        return SERVER_ENTRY_TIMEOUT_SEC
+        if stage == "init_game":
+            return CBT2_INIT_GAME_TIMEOUT
+        return old_timeout(stage)
 
     def reason_for(stage):
         if stage == "init_game":
-            return f"no INIT_GAME after CLIENT_JOIN within {SERVER_ENTRY_TIMEOUT_SEC:.1f}s"
-        return f"no {stage.upper()} after {SERVER_ENTRY_TIMEOUT_SEC:.1f}s"
+            return f"no INIT_GAME after CLIENT_JOIN within {CBT2_INIT_GAME_TIMEOUT:.1f}s"
+        return old_reason(stage)
 
     session._handshake_stage_timeout = timeout_for
     session._handshake_timeout_reason = reason_for
-    session._server_silence_timeout = SERVER_ENTRY_TIMEOUT_SEC
     if log_fn is not None:
-        log_fn(f"Тайм-аут входа и ожидания пакетов сервера: {SERVER_ENTRY_TIMEOUT_SEC:.0f}с")
+        log_fn(f"CBT2: увеличено ожидание INIT_GAME после CLIENT_JOIN до {CBT2_INIT_GAME_TIMEOUT:.0f}с")
+    return True
 
 
 try:
@@ -623,14 +630,7 @@ def ensure_engine_runtime(engine=None):
         from logic.managers import AllPlayersInfo as _AllPlayersInfo, StreamInfo as _StreamInfo
         from samp import packet_handler as _samp_packet_handler
         from samp.parsers import RPC as _RPC, RPCParser as _RPCParser
-        from samp import session as _session_module
         from samp.session import SampSession as _SampSession
-
-        # Keep the existing maximum number of initial UDP requests, spreading
-        # them over the connection window instead of increasing request volume.
-        _session_module.OPEN_CONNECTION_REQUEST_RETRY_INTERVAL = (
-            SERVER_ENTRY_TIMEOUT_SEC / _session_module.OPEN_CONNECTION_REQUEST_MAX_ATTEMPTS
-        )
 
         # 1. Compact per-bot RakNet reliable/split caches (~800 KiB/bot -> ~85 KiB/bot: saves ~100 MiB @ 140 bots)
         _RakNetProtocol._RECEIVED_RELIABLE_CACHE_SIZE = 1024
@@ -1099,7 +1099,10 @@ def ensure_engine_runtime(engine=None):
                 self.session._bbot_pkt_hook = pkt_hook
                 self.session._bbot_need_world_sync = bool(need_world_sync)
                 self.session._bbot_in_world = False
-                configure_server_entry_timeout(self.session, log_fn=log_fn)
+                self.session._server_silence_timeout = max(
+                    float(getattr(self.session, "_server_silence_timeout", 20.0)), 45.0
+                )
+                extend_cbt2_init_game_timeout(self.session, log_fn=log_fn)
 
             def _start_window_title_updater(self):
                 pass
@@ -1457,13 +1460,11 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
     first_shop_entry = story_route.FirstShopEntry()
     medkit_flow = story_medkit.FirstShop()
     styling_drive = story_styling.StylingDrive()
-    if tutorial_test:
-        allow_ride_skip = os.environ.get("BOT_TUTORIAL_RIDE_SKIP") == "1"
-        quest_drive = story_route.QuestDrive()
-        later_walk = story_route.LaterWalk()
-        story_progress = StoryProgress()
-        recorded_path = PathFollower(allow_ride_skip=allow_ride_skip)
-        tutorial_work = TutorialWork()
+    quest_drive = story_route.QuestDrive()
+    later_walk = story_route.LaterWalk()
+    story_progress = StoryProgress()
+    recorded_path = PathFollower()
+    tutorial_work = TutorialWork()
     engine_prompt = {"data": None, "source": None, "received_at": 0.0, "sent": False, "command_sent": False}
     vehicle_hint = {"open": False, "attempts": 0, "next_at": 0.0, "queued": False}
     tutorial_trace = deque(maxlen=80) if tutorial else ()
@@ -1678,7 +1679,11 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
             return
         with lock:
             if tutorial_test and tutorial_seen:
+                previous = tutorial_work.report.get("fuel_liters")
                 tutorial_work.game_text(text)
+                receipt = tutorial_work.report
+                if previous != receipt.get("fuel_liters"):
+                    tutorial_trace.append(f"Квитанция АЗС: {receipt['fuel_liters']} л, {receipt['fuel_cost']} руб.")
             recent_text.append("GameText: " + clean(text))
             if money_transfer is not None:
                 money_transfer.on_text(text)
@@ -1688,7 +1693,16 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
         set_screen("Диалог", f"{title or ''}\n{info or ''}", (button1, button2))
         with lock:
             if tutorial_test and tutorial_seen:
-                tutorial_work.shown(dialog_id, style, title, info, button1, button2)
+                if tutorial_work.task == CANISTER and slava_dialog_allows_interaction(dict(
+                        dialog_id=dialog_id, dialog_style=style, dialog_title=title, dialog_info=info,
+                        dialog_button1=button1, dialog_button2=button2)):
+                    tutorial_work.dialog = tutorial_work.canister_window = None
+                    recorded_path.empty_dialog()
+                else:
+                    tutorial_work.shown(dialog_id, style, title, info, button1, button2, api=api)
+                if tutorial_work.canister_window:
+                    distance = tutorial_work.report["canister_distance_cm"]
+                    tutorial_trace.append(f"АЗС: окно покупки за {story_dialogs.CANISTER_PRICE} руб., до канистры {distance} см")
             record_test_event("story_dialog", dialog_id=dialog_id, style=style,
                               title=clean(title)[:200], buttons=[clean(button1)[:80], clean(button2)[:80]])
 
@@ -1800,9 +1814,8 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
         nonlocal checkpoint
         with lock:
             checkpoint = [x, y, z, radius]
-            if tutorial_test:
-                quest_drive.observe("checkpoint", checkpoint[:3])
-                later_walk.observe(checkpoint[:3])
+            quest_drive.observe("checkpoint", checkpoint[:3])
+            later_walk.observe(checkpoint[:3])
             if tutorial:
                 tutorial_trace.append(f"Checkpoint: {checkpoint}")
                 record_test_event("story_checkpoint", position=checkpoint)
@@ -1815,9 +1828,8 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
         nonlocal checkpoint
         with lock:
             checkpoint = None
-            if tutorial_test:
-                quest_drive.observe("checkpoint", None)
-                later_walk.observe(None)
+            quest_drive.observe("checkpoint", None)
+            later_walk.observe(None)
 
     @emitter.on("OnSetRaceCheckpoint", sync=True)
     def on_race_checkpoint(api, checkpoint_type, position, next_position, radius):
@@ -1825,8 +1837,7 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
         with lock:
             race_checkpoint = {"type": checkpoint_type, "position": list(position),
                                "next": list(next_position), "radius": radius}
-            if tutorial_test:
-                quest_drive.observe("race", race_checkpoint["position"])
+            quest_drive.observe("race", race_checkpoint["position"])
             if tutorial:
                 tutorial_trace.append(f"RaceCheckpoint: {race_checkpoint}")
                 record_test_event("story_race_checkpoint", checkpoint=race_checkpoint)
@@ -1836,8 +1847,7 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
         nonlocal race_checkpoint
         with lock:
             race_checkpoint = None
-            if tutorial_test:
-                quest_drive.observe("race", None)
+            quest_drive.observe("race", None)
 
     @emitter.on("onSetMapIcon", sync=True)
     def on_map_icon(api, icon_id, xyz, marker_type, style):
@@ -1869,7 +1879,12 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
         with lock:
             note("Движение завершено: " + clean(state))
             if tutorial:
-                tutorial_trace.append("Движение завершено: " + clean(state))
+                # Each route controller already logs the individual waypoints.
+                if state == "tutorial_ride_skip" and tutorial_test:
+                    tutorial_trace.append("Машина остановлена перед пропуском поездки")
+                elif state != "arrived" or not tutorial_test or not active_progress(
+                        recorded_path, first_shop_drive, styling_drive):
+                    tutorial_trace.append("Движение завершено: " + clean(state))
 
     @emitter.on("onQuestTask", sync=True)
     def on_quest(api, text):
@@ -1884,8 +1899,17 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
         with lock:
             task = clean(text)
             if tutorial_test:
+                # Capture the previous call before the new task resets its lines.
+                now = time.monotonic()
+                station_done = story_progress.station_call_complete(now)
+                if (normalize(task) == CANISTER and story_progress.station_call_active(now)
+                        and not station_done):
+                    # The HUD can arrive between the last subtitle and the
+                    # controller tick that finishes it. Keep the call alive.
+                    story_progress.pending_station_task = task
+                    return
+                tutorial_work.quest(task, station_call_complete=station_done)
                 story_progress.quest(task)
-                tutorial_work.quest(task)
                 recorded_path.quest(task)
                 medkit_flow.quest(task)
                 styling_drive.quest(task)
@@ -2076,6 +2100,8 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
                         story_progress.notification(data.get("i"))
                 if tutorial_seen and medkit_flow.inv_closed and interface_id == InterfaceID.CALL_NOTIFICATION:
                     story_progress.observe_call(data, time.monotonic())
+                if tutorial_seen and interface_id == InterfaceID.DIALOG_NPC:
+                    story_progress.observe_line(data, time.monotonic())
                 if interface_id == InterfaceID.QUEST_TASK and data.get("o") == 1:
                     visible = data.get("mq")
                     if (medkit_flow.phase in ("exit", "call") and api.getbotinterior() == 0
@@ -2260,13 +2286,6 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
                 if values:
                     unknown_ui.append(f"Интерфейс {interface_id}: " + " | ".join(values)[:1800])
 
-    def story_dialog_clear(dialog):
-        # GetDialog may still return the last answered menu at the next stop.
-        if slava_dialog_allows_interaction(dialog):
-            return True
-        return (tutorial_test and isinstance(dialog, dict)
-                and dialog in (medkit_flow.buy_dialog, rental_answered, recorded_path.answered_dialog))
-
     def run_story_live(api, auth_state):
         nonlocal tutorial_walk_attempted, tutorial_walk_state, rental_answered
         if not tutorial_test or auth_state not in ("authenticated", "submitted") or is_stopping():
@@ -2274,44 +2293,139 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
         with lock:
             if tutorial_walk_state == "manual_stage" or not api.is_connected():
                 return False
-            if tutorial_walk_state in ("story_call_failed", "story_hint_failed"):
+            if tutorial_walk_state in ("story_call_failed", "story_call_timeout", "story_hint_failed",
+                                       "gift_blocked", "fuel_failed", "canister_response_failed"):
                 return True
-            if not tutorial_npc and not npc_keys and (tutorial_work.hint_due is not None or tutorial_work.waiting):
+            if (tutorial_work.task == CANISTER and tutorial_work.canister_window is None
+                    and not tutorial_work.report.get("fuel_canister_requested")
+                    and not tutorial_npc and not npc_keys
+                    and recorded_path.finish_canister_leg(api, frozen)):
+                tutorial_work.canister_target_found(time.monotonic())
+                tutorial_walk_attempted = True
+                tutorial_walk_state = "route_moving"
+                tutorial_trace.append("АЗС: движение прервалось, доходим до канистры")
+                record_test_event("canister_leg_resumed")
+                return True
+            if timeout := tutorial_work.canister_timeout(time.monotonic()):
+                if timeout != tutorial_walk_state:
+                    try:  # Diagnostics only: why did the last leg stop?
+                        dialog = api.GetDialog()
+                        dialog = dialog if isinstance(dialog, dict) else {}
+                        goal = recorded_path.final_goal
+                        stop = {"canister_diag_dialog_id": dialog.get("dialog_id"),
+                                "canister_diag_dialog_style": dialog.get("dialog_style"),
+                                "canister_diag_busy": int(not slava_dialog_allows_interaction(api.GetDialog())),
+                                "canister_diag_npc": int(bool(tutorial_npc or npc_keys)),
+                                "canister_diag_medkit": int(bool(medkit_flow.active)),
+                                "canister_diag_vehicle_hint": int(bool(vehicle_hint["open"])),
+                                "canister_diag_moving": int(api.getbottargetposition() is not None),
+                                "canister_diag_frozen": int(frozen is not False),
+                                "canister_diag_pending": int(bool(recorded_path.pending)),
+                                "canister_diag_object": int(recorded_path.canister_object is not None)}
+                        if goal:
+                            stop["canister_diag_cm"] = round(math.dist(api.getbotposition(), goal) * 100)
+                        tutorial_work.report.update(stop)
+                    except Exception as exc:
+                        record_test_event("canister_diag_error", error=type(exc).__name__)
+                    tutorial_trace.append("АЗС: " + CANISTER_FAILURES[timeout])
+                    record_test_event("story_canister_timeout", state=timeout)
+                tutorial_walk_attempted = True
+                tutorial_walk_state = timeout
+                return True
+            finishing = tutorial_work.finish.stage not in (None, "cancelled")
+            if not tutorial_npc and not npc_keys and (finishing or tutorial_work.hint_due is not None or tutorial_work.waiting):
                 try:
-                    state = tutorial_work.hint_tick(bot.session, time.monotonic()) or tutorial_work.waiting
+                    now = time.monotonic()
+                    if finishing:
+                        state = tutorial_work.finish.tick(api, bot.session, story_progress.notices, now)
+                    elif tutorial_work.hint_due is not None:
+                        state = tutorial_work.hint_tick(bot.session, now)
+                    elif tutorial_work.waiting.startswith("fuel_"):
+                        state = tutorial_work.fuel_tick(api, bot.session, now)
+                    else:
+                        state = tutorial_work.waiting
                 except Exception as exc:
-                    state = "story_hint_failed"
-                    record_test_event("story_hint_failed", error=type(exc).__name__)
+                    state = ("gift_blocked" if finishing else "fuel_failed"
+                             if (tutorial_work.waiting or "").startswith("fuel_") else "story_hint_failed")
+                    record_test_event("story_work_error", state=state, error=type(exc).__name__)
                 if state != tutorial_walk_state:
                     record_test_event("story_work", state=state)
+                    if state == "fuel_wait_receipt":
+                        tutorial_trace.append(f"АЗС: запрошено {tutorial_work.report['fuel_requested_liters']} л, ждём квитанцию")
+                    elif state == "story_hint_closed":
+                        tutorial_trace.append("Запрошено закрытие подсказки: " + tutorial_work.task)
                 tutorial_walk_attempted = True
                 tutorial_walk_state = state
                 return True
             if tutorial_npc and story_progress.npc_key(tutorial_npc, time.monotonic()) is not None:
                 return False
+            if (story_progress.call and story_progress.task == "отъехать от заправки"
+                    and api.getbottargetposition() is not None):
+                return True  # Finish parking before answering the phone.
             call_type = None if tutorial_npc or npc_keys else story_progress.take_call(time.monotonic())
             if call_type is not None:
                 tutorial_walk_attempted = True
                 try:
-                    api.send_call_notification_response(call_type)
+                    if api.send_call_notification_response(call_type) is False:
+                        story_progress.reset_call()
+                        tutorial_walk_state = "story_call_failed"
+                        record_test_event("story_call_failed")
+                        return True
                     tutorial_walk_state = "story_call_answered"
+                    tutorial_trace.append("Дядя Слава: ответ на звонок отправлен")
                     record_test_event("story_call_answered")
                 except Exception as exc:
                     tutorial_walk_state = "story_call_failed"
                     record_test_event("story_call_failed", error=type(exc).__name__)
                 return True
+            if story_progress.pending_station_task and story_progress.station_call_complete(time.monotonic()):
+                apply_quest(story_progress.pending_station_task)
+            station_call_state = None
+            if story_progress.answered and not tutorial_npc and not npc_keys:
+                tutorial_walk_attempted = True
+                try:
+                    state = story_progress.call_tick(bot.session, time.monotonic())
+                except Exception as exc:
+                    state = "story_call_failed"
+                    record_test_event("story_call_failed", error=type(exc).__name__)
+                # During the station call allow only the exit from the parked
+                # car. On foot, consume every tick until the purchase task.
+                if (state in ("story_call_listening", "story_call_wait_task")
+                        and story_progress.station_call_active(time.monotonic())
+                        and api.getbotsyncstate() == "vehicle"):
+                    recorded_path.prepare_station_exit()
+                    station_call_state = state
+                else:
+                    if state != tutorial_walk_state or state == "story_call_line_sent":
+                        record_test_event("story_call", state=state, index=story_progress.line_index)
+                        if (tutorial_walk_state == "route_wait_exit"
+                                and story_progress.station_call_active(time.monotonic())
+                                and api.getbotsyncstate() == "onfoot"):
+                            tutorial_trace.append("АЗС: вышли из машины, стоим до конца звонка Славы")
+                        if state == "story_call_line_sent":
+                            tutorial_trace.append(f"Дядя Слава: реплика {story_progress.line_index}/{len(story_progress.lines)} завершена")
+                    tutorial_walk_state = state
+                    return True
+            if gate := tutorial_work.canister_route_state(map_icons, time.monotonic()):
+                if gate == "canister_wait_gps" and gate != tutorial_walk_state:
+                    tutorial_trace.append("АЗС: получено задание на покупку, ждём GPS канистры")
+                tutorial_walk_attempted = True
+                tutorial_walk_state = gate
+                return True
             return_car = story_live.return_car_task(tutorial_task)
             if tutorial_work.open_requested and tutorial_work.dialog is None and tutorial_task:
                 # Do not keep walking while waiting for the cashier's response.
                 return True
-            if (recorded_path.options and not medkit_flow.active and not vehicle_hint["open"]
+            if ((recorded_path.options or station_call_state) and not medkit_flow.active and not vehicle_hint["open"]
                     and not tutorial_npc and not npc_keys and live_food_action is None
                     and tutorial_walk_state not in ("car_entry_requested", "car_entry_failed",
                                                     "car_walk_started", "car_seated", "npc_answered")
                     and not tutorial_walk_state.startswith("kiosk_")):
                 try:
                     dialog = api.GetDialog()
-                    busy = not story_dialog_clear(dialog)
+                    cached = (tutorial_work.dialog is None and dialog in (
+                        medkit_flow.buy_dialog, rental_answered, recorded_path.answered_dialog))
+                    busy = not (slava_dialog_allows_interaction(dialog) or cached)
                     if not busy and not live_action_attempts and tutorial_work.request_menu(api, frozen):
                         tutorial_walk_attempted = True
                         tutorial_walk_state = "shop_repair_menu_requested"
@@ -2321,12 +2435,45 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
                         car = story_live.unique_tutorial_car(api.getallvehicles() or {}, api.getbotposition())
                         if car and math.dist(api.getbotposition(), car[1]) <= 5:
                             recorded_path.options = ()
-                    state = recorded_path.tick(api, frozen, busy, time.monotonic(), drive=quest_drive)
+                    transfer = recorded_path.requested_at is not None
+                    had_canister = recorded_path.canister_object is not None
+                    now = time.monotonic()
+                    state = recorded_path.tick(api, frozen, busy, now, icons=map_icons,
+                                               canister_gps=tutorial_work.canister_gps)
+                    if not had_canister and recorded_path.canister_object is not None:
+                        tutorial_work.canister_target_found(now)
+                    if transfer and recorded_path.requested_at is None:
+                        tutorial_trace.append("Перенос подтверждён по позиции водителя")
+                        record_test_event("route_transfer_confirmed", path=recorded_path.key)
+                    if (not state and not busy and not live_action_attempts and recorded_path.key
+                            and recorded_path.progress()["reached"]):
+                        state = tutorial_work.pickup_tick(api, recorded_path.key, frozen, now=now)
+                        if state == "route_failed":
+                            recorded_path.failed = True
+                    if busy and recorded_path.options == ("fuel",):
+                        state = "route_wait_dialog"
                 except Exception as exc:
                     state = "route_failed"
                     recorded_path.failed = True
                     record_test_event("route_error", error=type(exc).__name__)
                 if state:
+                    if state == "route_dispatched":
+                        label = progress_text(recorded_path.progress())
+                        if recorded_path.key == "canister" and recorded_path.final_goal is not None:
+                            label += " · идём к канистре" if recorded_path.canister_object else " · идём по GPS"
+                        tutorial_trace.append(label)
+                    elif state == "route_skip_requested":
+                        tutorial_trace.append("Выбрано «Да» в предложении пропустить поездку, ждём перенос")
+                    elif state == "route_wait_offer" and state != tutorial_walk_state:
+                        tutorial_trace.append("Остановка в конце участка, ждём предложение пропуска поездки")
+                    elif state == "route_wait_slava_call" and state != tutorial_walk_state:
+                        tutorial_trace.append("Достигнута точка звонка, ждём Славу")
+                    if state != tutorial_walk_state and state == "story_pickup_sent":
+                        if recorded_path.key == "canister":
+                            distance = tutorial_work.report["canister_distance_cm"]
+                            tutorial_trace.append(f"АЗС: до канистры {distance} см, ждём окно покупки")
+                        else:
+                            tutorial_trace.append("Запрошено взаимодействие: " + str(tutorial_task))
                     if state != tutorial_walk_state or state == "route_dispatched":
                         record_test_event("route_path", state=state, path=recorded_path.key,
                                           index=recorded_path.index)
@@ -2336,12 +2483,15 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
                 if tutorial_walk_state.startswith("route_") and not recorded_path.pending:
                     tutorial_walk_state = "waiting_checkpoint"
                     tutorial_walk_attempted = False
+            if station_call_state:
+                tutorial_walk_attempted = True
+                tutorial_walk_state = station_call_state
+                return True
             if quest_drive.active and (api.getbotsyncstate() == "vehicle"
                                        or normalize(tutorial_task) != "вернуться к дяде славе"):
                 tutorial_walk_attempted = True
                 try:
-                    busy = bool(tutorial_npc or npc_keys) or not story_dialog_clear(api.GetDialog())
-                    state = quest_drive.tick(api, frozen, busy)
+                    state = quest_drive.tick(api, frozen, bool(tutorial_npc or npc_keys))
                 except Exception as exc:
                     state = "route_failed"
                     quest_drive.failed = True
@@ -2692,7 +2842,11 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
                     car_wait("car_wait_unfreeze", "персонаж заморожен сервером")
                     return True
                 dialog = api.GetDialog()
-                if not story_dialog_clear(dialog):
+                answered_dialog = (return_car and tutorial_work.dialog is None and dialog is not None
+                                   and (dialog == recorded_path.answered_dialog
+                                        or (medkit_flow.buy_sent and dialog == medkit_flow.buy_dialog)))
+                if not slava_dialog_allows_interaction(dialog) and not answered_dialog and not story_live.answered_transport_dialog(
+                        tutorial_task, dialog, rental_answered):
                     car_wait("car_wait_dialog", "предыдущий диалог ещё открыт; ID " + str(dialog.get("dialog_id") if isinstance(dialog, dict) else None))
                     return True
                 tutorial_walk_attempted = True
@@ -2772,9 +2926,13 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
                                                          story_progress.context(time.monotonic()))
                     dispatch = story_dialogs.execute
             if action is None:
+                if tutorial_work.task == CANISTER:
+                    # This leg belongs exclusively to the station route.
+                    # Never fall through to a stale generic checkpoint.
+                    return True
                 if not later_walk.active:
                     return False
-                if live_action_attempts or not story_dialog_clear(dialog):
+                if live_action_attempts:
                     return True
                 tutorial_walk_attempted = True
                 try:
@@ -2795,17 +2953,24 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
                 if action.kind == "transport":
                     current_dialog = api.GetDialog()
                     rental_answered = dict(current_dialog) if isinstance(current_dialog, dict) else None
+                if action.kind == "fuel_canister":
+                    balance = api.getbotmoney()
                 sent = dispatch(api, action)
-                if sent and action.kind in ("mine_job", "mine_end", "fuel_canister"):
+                if sent and action.kind in ("fuel_canister", "shop_repair", "mine_job", "mine_end"):
+                    # GetDialog keeps the last window even after a successful
+                    # response. A new on_dialog will make it fresh again.
                     recorded_path.answered_dialog = dict(dialog)
+                    tutorial_work.dialog = None
+                    if action.kind == "fuel_canister":
+                        tutorial_work.canister_requested(balance, time.monotonic())
+                    else:
+                        tutorial_work.report[action.kind + "_requested"] = True
                     if action.kind == "mine_job":
                         recorded_path.job_requested = True
-                if sent and action.kind in ("fuel_canister", "shop_repair", "mine_job", "mine_end"):
-                    tutorial_work.report[action.kind + "_requested"] = True
-                if later_walk.active:
+                if action.kind == "fuel_canister":
+                    tutorial_walk_state = "canister_wait_purchase" if sent else "canister_response_failed"
+                elif later_walk.active:
                     tutorial_walk_state = "foot_wait_quest" if sent else "foot_failed"
-                if action.kind == "shop_repair" and sent:
-                    medkit_flow.buy_dialog = dict(dialog)
                 if action.kind == "transport" and not sent:
                     rental_answered = None
                 tutorial_trace.append("Тест сюжета: " + action.kind +
@@ -2814,7 +2979,9 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
             except Exception as exc:
                 if action.kind == "transport":
                     rental_answered = None
-                if later_walk.active:
+                if action.kind == "fuel_canister":
+                    tutorial_walk_state = "canister_response_failed"
+                elif later_walk.active:
                     tutorial_walk_state = "foot_failed"
                 tutorial_trace.append("Тест сюжета: ошибка " + type(exc).__name__)
                 record_test_event("story_action_error", action=action.kind, error=type(exc).__name__)
@@ -3027,12 +3194,11 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
             first_shop_entry.reset()
             medkit_flow.reset()
             styling_drive.reset()
-            if tutorial_test:
-                quest_drive.reset()
-                later_walk.quest(None)
-                story_progress = StoryProgress()
-                recorded_path = PathFollower(allow_ride_skip=allow_ride_skip)
-                tutorial_work = TutorialWork()
+            quest_drive.reset()
+            later_walk.quest(None)
+            story_progress = StoryProgress()
+            recorded_path = PathFollower()
+            tutorial_work = TutorialWork()
             engine_prompt.update(data=None, source=None, received_at=0.0, sent=False, command_sent=False)
             vehicle_hint.update(open=False, attempts=0, next_at=0.0, queued=False)
             kiosk_hint_attempts = 0
@@ -3342,6 +3508,7 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
                 "slava_previous_point": slava_previous_point if tutorial_test else None,
                 "story_reference": reference_matches(tutorial_task) if tutorial else [],
                 "tutorial_trace": list(tutorial_trace) if tutorial else [],
+                "route_progress": active_progress(recorded_path, first_shop_drive, styling_drive) if tutorial_test else None,
                 "tutorial_transport": transport_diagnostics.snapshot() if tutorial else None,
                 "tutorial_interaction_check": slava_interaction_diagnostics(
                     tutorial_task, character, map_icons, nearby_labels, frozen, tutorial_walk_state,
@@ -3380,7 +3547,8 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
                 "unknown_rpcs": list(unknown_rpcs.values()),
                 "test_timeline": list(test_timeline) if tutorial_test else None,
                 "tutorial_gift": story_progress.snapshot() if tutorial_test and tutorial_seen else None,
-                "tutorial_work": dict(tutorial_work.report) if tutorial_test and tutorial_seen else None,
+                "tutorial_work": {**tutorial_work.report, **tutorial_work.finish.report}
+                                 if tutorial_test and tutorial_seen else None,
                 "screen_text": [f"{key}: {value}" for key, value in screen.items() if value]
                     + [f"TextDraw {key}: {value[0]}" for key, value in list(textdraws.items())[:100] if value[0]]
                     + list(recent_text) + list(unknown_ui),
@@ -3556,8 +3724,7 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
                 proxy_address=proxy,
                 json_ui=JsonUIConfig(console_output=False),
                 registration=RegistrationConfig(
-                    enabled=True, auto_login=(mode == "existing"), password=account["password"],
-                    ack_timeout=SERVER_ENTRY_TIMEOUT_SEC,
+                    enabled=True, auto_login=(mode == "existing"), password=account["password"]
                 ),
                 local_emitter=emitter,
                 log_fn=_log_engine,
@@ -3781,7 +3948,7 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
                                     and bot.api.getbotsyncstate() == "onfoot"
                                     and bot.api.getbottargetposition() is None
                                     and not tutorial_interaction_attempted
-                                    and story_dialog_clear(bot.api.GetDialog())
+                                    and slava_dialog_allows_interaction(bot.api.GetDialog())
                                     and slava_interaction_ready(task, map_icons, nearby_labels, bot.api.getbotposition()))
                         parking_interact = (tutorial_test and not respond and not interact and not npc_keys and not npc
                                             and tutorial_walk_state in ("waiting_checkpoint", "walk_started")
@@ -4046,9 +4213,10 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
                 authenticated=(bot.session.connected
                                and current_state_value in ("authenticated", "submitted")
                                and not bot.session.is_handshake_recovery_pending()),
-                active=(tutorial_test and tutorial_walk_state != "manual_stage"
+                active=(tutorial_walk_state != "manual_stage"
                         and bool(tutorial_task or recorded_path.options or medkit_flow.active or styling_drive.active
-                                 or tutorial_work.hint_due is not None)),
+                                 or story_progress.call or story_progress.answered
+                                 or tutorial_work.hint_due is not None or tutorial_work.finish.stage)),
             )
             if next_chat_wait is not None:
                 loop_delay = min(loop_delay, next_chat_wait)

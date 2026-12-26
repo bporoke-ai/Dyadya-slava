@@ -130,15 +130,12 @@ def _test_parallel_5_streams_and_broadcast_gate():
     active_handshakes = 0
     max_concurrent = 0
     launched_records = []
-    wave_starts = []
     stream_procs = []
 
     def parallel_fake_launch(ip, port, nick, mode, password, proxy, tutorial):
         nonlocal active_handshakes, max_concurrent
         with lock:
             idx = len(launched_records) + 1
-            if idx in (1, 6, 11):
-                wave_starts.append(_time.monotonic())
             launched_records.append((ip, int(port), nick, mode, proxy))
             active_handshakes += 1
             if active_handshakes > max_concurrent:
@@ -178,12 +175,16 @@ def _test_parallel_5_streams_and_broadcast_gate():
         twelve_accounts = [(f"Bot{i}_Stream", f"pw{i}") for i in range(1, 13)]
         shared_p = {"bots": {}, "stop_launch": False, "batch_total": 12, "batch_attempted": 0}
         prog_p = Progress()
+        t0 = _time.monotonic()
         asyncio.run(main.run_batch(shared_p, list(twelve_accounts), "80.66.82.19", 7030, "auto", prog_p))
+        elapsed = _time.monotonic() - t0
         check("5 streams launched all 12 accounts", len(launched_records) == 12, len(launched_records))
         check("peak simultaneous streams == 5", max_concurrent == 5, max_concurrent)
-        gaps = [b - a for a, b in zip(wave_starts, wave_starts[1:])]
-        check("local rate limit spaces out all three waves",
-              len(gaps) == 2 and all(gap >= 14.9 for gap in gaps), gaps)
+        check(
+            "waves of 5 enforce >=2s inter-wave cooldown while beating 33s sequential",
+            4.0 <= elapsed < 9.5,
+            round(elapsed, 2),
+        )
         check("all 5-stream CBT2 launches bypassed proxy",
               all(rec[4] is None and rec[3] == "auto" for rec in launched_records), launched_records)
 
@@ -207,55 +208,6 @@ def _test_parallel_5_streams_and_broadcast_gate():
 
 
 _test_parallel_5_streams_and_broadcast_gate()
-
-
-def _test_local_staging_during_stalled_wave():
-    from unittest.mock import patch
-
-    async def scenario():
-        shared = {"bots": {}, "stop_launch": False, "batch_total": 16}
-        launches = []
-
-        def stalled_launch(*args):
-            process = FakeProcess(True)
-            process.state_snapshot = {"state": "connecting"}
-            launches.append(process)
-            return process, ROOT / "unused-status"
-
-        loop = asyncio.get_running_loop()
-        real_time = loop.time
-        offset = 0.0
-        with patch.object(main.rakbot, "launch", stalled_launch), \
-                patch.object(loop, "time", lambda: real_time() + offset):
-            task = asyncio.create_task(main.run_batch(
-                shared, [(str(i), None) for i in range(16)],
-                *main.CBT2_PARALLEL_AUTO_ENDPOINT, "auto", Progress(),
-            ))
-            try:
-                for _ in range(60):
-                    if len(shared["bots"]) == 5:
-                        break
-                    await asyncio.sleep(0.025)
-                check("first wave starts without opening later waves", len(launches) == 5)
-                for expected in (1, 2, 3):
-                    offset += 15.1
-                    await asyncio.sleep(0.05)
-                    check("stalled wave allows only local preparation",
-                          shared.get("batch_waiting_waves") == expected and len(launches) == 5,
-                          (expected, shared.get("batch_waiting_waves"), len(launches)))
-                check("queued counts include all pending accounts",
-                      shared.get("batch_pending_count") == 11 and "3/40" in main.batch_summary(shared))
-            finally:
-                shared["stop_launch"] = True
-                await asyncio.wait_for(task, timeout=2)
-            check("stop clears staged work without launching it",
-                  "batch_waiting_waves" not in shared and shared["batch_pending_count"] == 0
-                  and shared["batch_connecting_count"] == 0 and len(launches) == 5)
-
-    asyncio.run(scenario())
-
-
-_test_local_staging_during_stalled_wave()
 
 
 def _test_broadcast_waits_for_all_accounts_entered():
@@ -313,7 +265,7 @@ def _test_broadcast_waits_for_all_accounts_entered():
             msg_task = asyncio.create_task(main.periodic_auto_messages(shared_b, ["Тест рассылки"], 0.05))
 
             # Wait until all 6 accounts are authenticated (`batch_queue_settled == True`), while Bot #6 is still NOT in world
-            deadline = asyncio.get_running_loop().time() + main.LocalWaveQueue.INTERVAL_SEC + 5.0
+            deadline = asyncio.get_running_loop().time() + 3.0
             while asyncio.get_running_loop().time() < deadline and not shared_b.get("batch_queue_settled"):
                 await asyncio.sleep(0.05)
             await asyncio.sleep(0.25)
@@ -651,7 +603,7 @@ def _test_wave_waits_100pct_in_world_and_retries_transient_drops():
         task = asyncio.create_task(
             main.run_batch(shared_w, list(accs), "80.66.82.19", 7030, "auto", rec_prog)
         )
-        deadline = asyncio.get_running_loop().time() + main.LocalWaveQueue.INTERVAL_SEC + 14.0
+        deadline = asyncio.get_running_loop().time() + 14.0
         while asyncio.get_running_loop().time() < deadline and not shared_w.get("batch_queue_settled"):
             await asyncio.sleep(0.05)
 

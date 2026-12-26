@@ -35,7 +35,7 @@ STEPS = (
     Step(310, 'interact_second_shop', 'shop_task_complete'),
     Step(320, 'leave_second_shop', 'outside_shop'),
     Step(330, 'enter_vehicle', 'seated'),
-    Step(360, 'drive_to_arzamas', 'arzamas_arrival'),
+    Step(360, 'drive_to_call', 'road_call_received'),
     Step(380, 'drive_to_mine', 'mine_arrival'),
     Step(420, 'enter_mine', 'mine_interior'),
     Step(460, 'change_uniform', 'uniform_on'),

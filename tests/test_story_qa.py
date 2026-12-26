@@ -26,27 +26,29 @@ SCRIPT = (
     ('drive_to_service', 'service_arrival'),
     ('complete_service', 'service_task_complete'),
     ('drive_to_fuel', 'fuel_arrival'),
-    ('complete_fuel_task', 'refueled', 'left_station', 'call_finished', 'canister_task',
-     'canister_bought', 'fuel_task_complete'),
+    ('complete_fuel_task', 'refueled', 'left_station', 'station_call_answered', 'exited_car',
+     'call_finished', 'canister_task', 'walking_to_pump', 'canister_pickup', 'canister_bought', 'fuel_task_complete'),
     ('enter_second_shop', 'shop_interior'),
     ('interact_second_shop', 'repair_kit_bought', 'shop_task_complete'),
     ('leave_second_shop', 'outside_shop'),
     ('enter_vehicle', 'seated'),
-    ('drive_to_arzamas', 'arzamas_arrival'),
-    ('drive_to_mine', 'mine_arrival'),
+    ('drive_to_call', 'shop_call_finished', 'road_call_received'),
+    ('drive_to_mine', 'road_call_finished', 'skip_offered', 'stopped', 'skip_accepted', 'transferred', 'mine_arrival'),
     ('enter_mine', 'mine_interior'),
     ('change_uniform', 'foreman_tour_finished', 'uniform_on'),
     ('mine_ore', 'slider_first', 'slider_second', 'ore_collected'),
     ('deliver_ore', 'ore_delivered'),
     ('quit_and_return_uniform', 'foreman_quit_accepted', 'uniform_off'),
     ('leave_mine', 'outside_mine'),
-    ('enter_vehicle', 'seated'),
-    ('drive_to_slava', 'slava_arrival'),
+    ('enter_vehicle', 'mine_exit_call_finished', 'seated'),
+    ('drive_to_slava', 'return_call_finished', 'skip_offered', 'stopped', 'skip_accepted', 'transferred', 'slava_arrival'),
     ('complete_case_tutorial', 'tutorial_end'),
 )
 
 
 class StoryQA(unittest.TestCase):
+    slider_samples = ((116, 168.5, 179), (168, 198.5, 235))
+
     def setUp(self):
         self.sim = Tutorial()
 
@@ -64,8 +66,8 @@ class StoryQA(unittest.TestCase):
                 self.assertIsNone(s.open_case())
                 self.assertEqual(s.inventory.cases, 0)
                 car = 'qa_car' if name in ('assigned_vehicle', 'seated') else None
-                data = {'refueled': {'liters': 107}, 'slider_first': {'slider': (116, 168.5, 179)},
-                        'slider_second': {'slider': (168, 198.5, 235)}}.get(name, {})
+                data = {'refueled': {'liters': 107}, 'slider_first': {'slider': self.slider_samples[0]},
+                        'slider_second': {'slider': self.slider_samples[1]}}.get(name, {})
                 self.assertTrue(self.send(index, name, car, **data), (index, name, s.error))
                 if name == 'medkit_bought':
                     self.assertEqual(s.inventory.medkits, 1)
@@ -92,12 +94,12 @@ class StoryQA(unittest.TestCase):
         before = asdict(s.inventory)
         self.assertEqual((s.replay.index, s.seated), (0, False))
         self.assertEqual(before, dict(cases=0, medkits=0, ore=0, uniform=False,
-                                      repair_kits=0, canisters=0, rewards={}))
+                                      repair_kits=0, canisters=0, rewards={}, rubles=1000))
         self.play()
         ready = asdict(s.inventory)
         self.assertTrue(s.replay.done)
         self.assertEqual(s.phase, 'case_ready')
-        self.assertEqual(ready, dict(before, cases=1, repair_kits=1, canisters=1))
+        self.assertEqual(ready, dict(before, cases=1, repair_kits=1, canisters=1, rubles=500))
         self.assertFalse(self.send(34, 'reward_confirmed'))
         self.assertEqual(s.open_case(), 'qa_star')
         opened = asdict(s.inventory)
@@ -118,6 +120,99 @@ class StoryQA(unittest.TestCase):
         for label, snapshot in zip(('start', 'ready', 'opened', 'confirmed'),
                                    (before, ready, opened, after)):
             print(label, snapshot)
+
+    def test_both_rides_require_call_stop_and_confirmed_transfer(self):
+        for step, call, arrival in ((24, 'road_call_finished', 'mine_arrival'),
+                                    (32, 'return_call_finished', 'slava_arrival')):
+            self.sim.restart()
+            self.play(step)
+            self.assertFalse(self.send(step, 'skip_offered'))
+            self.assertTrue(self.send(step, call))
+            self.assertTrue(self.send(step, 'skip_offered'))
+            self.assertFalse(self.send(step, 'skip_accepted'))
+            self.assertTrue(self.send(step, 'stopped'))
+            self.assertTrue(self.send(step, 'skip_accepted'))
+            self.assertFalse(self.send(step, arrival))
+            self.assertFalse(self.send(step, 'skip_accepted'))
+            self.assertTrue(self.send(step, 'transferred'))
+            self.assertTrue(self.send(step, arrival))
+
+    def test_ore_delivery_consumes_the_single_load_once(self):
+        self.play(28)
+        self.assertEqual(self.sim.inventory.ore, 1)
+        self.assertTrue(self.send(28, 'ore_delivered'))
+        self.assertFalse(self.send(28, 'ore_delivered'))
+        self.assertEqual(self.sim.inventory.ore, 0)
+        self.assertEqual(self.sim.waiting_for, 'foreman_quit_accepted')
+
+    def reach_canister(self):
+        self.play(18)
+        inventory = self.sim.inventory
+        balance = inventory.rubles
+        self.assertTrue(self.send(18, 'refueled', liters=107))
+        self.assertTrue(self.send(18, 'left_station'))
+        self.assertFalse(self.send(18, 'exited_car'))
+        self.assertTrue(self.sim.seated)
+        for event in ('station_call_answered', 'exited_car', 'call_finished', 'canister_task',
+                      'walking_to_pump', 'canister_pickup'):
+            self.assertFalse(self.send(18, 'canister_bought'))
+            self.assertEqual((inventory.rubles, inventory.canisters), (balance, 0))
+            self.assertTrue(self.send(18, event))
+        self.assertFalse(self.sim.seated)
+        self.assertEqual((inventory.rubles, inventory.canisters), (balance, 0))
+
+    def test_cannot_buy_before_call_walk_and_pickup_or_buy_twice(self):
+        self.reach_canister()
+        inventory = self.sim.inventory
+        self.assertTrue(self.send(18, 'canister_bought'))
+        self.assertEqual((inventory.rubles, inventory.canisters), (500, 1))
+        self.assertFalse(self.send(18, 'canister_bought'))
+        self.assertEqual((inventory.rubles, inventory.canisters), (500, 1))
+
+    def test_canister_with_exact_funds(self):
+        inventory = self.sim.inventory
+        inventory.rubles = 500
+        self.reach_canister()
+        self.assertTrue(self.send(18, 'canister_bought'))
+        self.assertEqual((inventory.rubles, inventory.canisters), (0, 1))
+        self.assertTrue(self.send(18, 'fuel_task_complete'))
+
+    def test_canister_insufficient_funds_blocks_progress_without_debit(self):
+        for balance in (200, 499):
+            with self.subTest(balance=balance):
+                self.sim.restart()
+                inventory = self.sim.inventory
+                inventory.rubles = balance
+                self.reach_canister()
+                self.assertFalse(self.send(18, 'canister_bought'))
+                self.assertEqual(self.sim.error, f'insufficient funds for canister: balance={balance} price=500')
+                self.assertEqual(self.sim.phase, 'stopped')
+                self.assertFalse(self.send(18, 'canister_bought'))
+                self.assertFalse(self.send(18, 'fuel_task_complete'))
+                self.assertEqual(self.sim.replay.index, 18)
+                self.assertEqual((inventory.rubles, inventory.canisters), (balance, 0))
+
+    def test_missing_canister_confirmation_neither_charges_nor_advances(self):
+        self.reach_canister()
+        for _ in range(self.sim.LIMIT):
+            self.assertFalse(self.send(18, 'fuel_task_complete'))
+        self.assertIn('timeout step=18 expected=canister_bought', self.sim.error)
+        self.assertFalse(self.send(18, 'canister_bought'))
+        inventory = self.sim.inventory
+        self.assertEqual((inventory.rubles, inventory.canisters), (1000, 0))
+        self.assertEqual(self.sim.replay.index, 18)
+
+    def test_no_walking_during_station_call_or_before_purchase_task(self):
+        self.play(18)
+        self.assertTrue(self.send(18, 'refueled', liters=107))
+        for event in ('left_station', 'station_call_answered', 'exited_car'):
+            self.assertTrue(self.send(18, event))
+        for event in ('call_finished', 'canister_task'):
+            self.assertFalse(self.send(18, 'walking_to_pump'))
+            self.assertFalse(self.send(18, 'canister_pickup'))
+            self.assertEqual(self.sim.inventory.canisters, 0)
+            self.assertTrue(self.send(18, event))
+        self.assertTrue(self.send(18, 'walking_to_pump'))
 
     def test_overfill_and_duplicate_fuel(self):
         self.play(18)

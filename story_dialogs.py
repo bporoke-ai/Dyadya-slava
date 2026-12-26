@@ -2,6 +2,8 @@
 import re
 from story_live import Action, norm
 
+CANISTER_PRICE = 500
+
 
 def _rows(dialog):
     rows = str(dialog.get('dialog_info') or '').replace('\r\n', '\n').splitlines()
@@ -34,7 +36,7 @@ def choose(task, dialog, *, answered=None):
     body = norm(dialog.get('dialog_info')).rstrip('?!.')
     if (task == 'купить канистру с бензином' and title == 'покупка канистры'
             and b1 == 'да' and b2 == 'нет'
-            and body == 'канистра на этой заправке стоит 500 руб вы хотите купить ее'):
+            and re.fullmatch(rf'канистра на этой заправке стоит {CANISTER_PRICE}\s*(?:руб(?:лей)?|₽)\.? вы хотите купить ее', body)):
         return Action('fuel_canister', 0)
     if (task == 'переодеться в рабочую форму' and title == 'работа шахтера'
             and b1 == 'да' and b2 == 'нет' and body == 'вы хотите устроиться на работу шахтера'):

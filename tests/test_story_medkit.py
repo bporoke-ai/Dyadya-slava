@@ -3,8 +3,8 @@ from unittest.mock import Mock
 from story_medkit import FirstShop, medkit_slot, exit_pickup, BUY, USE, EXIT, DOOR, LINES
 
 class MedkitTests(unittest.TestCase):
-    def test_recorded_approach_without_pickup_never_activates_exit(self):
-        from story_paths import POINTS
+    def test_original_cashier_and_no_exit_without_pickup(self):
+        from story_medkit import CASHIER
         api = Mock()
         api.getbotinterior.return_value = 1
         api.getbotsyncstate.return_value = "onfoot"
@@ -12,12 +12,15 @@ class MedkitTests(unittest.TestCase):
         api.GetDialog.return_value = None
         api.getallpickups.return_value = {}
         shop = FirstShop()
-        for task, path in ((BUY, "medkit"), (EXIT, "first_exit")):
-            shop.quest(task)
-            api.getbotposition.return_value = POINTS[path][0]
-            shop.tick(api, Mock(), {}, False, 0)
-            self.assertEqual(api.MoveToCoord.call_args.args, POINTS[path][-1])
-        self.assertEqual(api.MoveToCoord.call_count, 2)
+        shop.quest(BUY)
+        api.getbotposition.return_value = DOOR
+        shop.tick(api, Mock(), {}, False, 0)
+        self.assertEqual(CASHIER, (1547.1553955, 414.3533325, 1001.0393066))
+        api.MoveToCoord.assert_called_once_with(*CASHIER, mode="walk", completion_distance=1.0, stop_on_dialog=True)
+        shop.quest(EXIT)
+        api.getbotposition.return_value = CASHIER
+        shop.tick(api, Mock(), {}, False, 1)
+        api.MoveToCoord.assert_called_once()
         api.SendPickup.assert_not_called()
 
     def test_inventory_live_slot(self):

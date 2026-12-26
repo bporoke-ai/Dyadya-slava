@@ -58,34 +58,9 @@ class TelegramSlavaTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("launch_task", self.context.bot_data)
             self.assertIn("BOT_TUTORIAL_TEST_ENDPOINT", show.await_args.args[1])
 
-    async def test_entry_budget_is_separate_from_story_idle_timer(self):
-        clock = SimpleNamespace(time=Mock(side_effect=[0, 0, 0, 599, 600]))
-        proc = Mock()
-        proc.poll.return_value = None
-        self.assertEqual(main.rakbot.SERVER_ENTRY_TIMEOUT_SEC, 600)
-        with (
-            patch.object(main, "resource_snapshot", return_value=None),
-            patch.object(main, "asyncio", SimpleNamespace(
-                get_running_loop=lambda: clock, sleep=AsyncMock(),
-                to_thread=AsyncMock(return_value=(proc, None)))),
-            patch.object(main, "read_status", return_value={"state": "connecting"}),
-            patch.object(main, "stop_process", new_callable=AsyncMock),
-        ):
-            await main.run_slava_test({"bots": {}, "stop_launch": False}, self.chat,
-                                      "127.0.0.1", 7777, "Test_User")
-        report = json.load(self.chat.send_document.await_args.kwargs["document"])
-        self.assertEqual(report["result"], "entry_timeout")
-        self.assertEqual(clock.time.call_count, 5)
-
-    def test_new_stages_have_visible_status(self):
-        for stage in ("route_wait_transfer", "route_dispatched", "foot_failed", "car_seated",
-                      "story_call_answered", "foot_wait_checkpoint", "fuel_wait_input",
-                      "mine_progress", "mine_wait_input", "shop_repair_menu_requested"):
-            self.assertNotIn("Ожидание данных", main.tutorial_summary({"tutorial": stage}, True))
-
-    async def report_for_exit(self, status):
+    async def report_for_exit(self, status, *, running=False):
         process = Mock()
-        process.poll.return_value = 1
+        process.poll.return_value = None if running else 1
         with (
             patch.object(main, "resource_snapshot", return_value=None),
             patch.object(main.rakbot, "launch", return_value=(process, None)),
@@ -166,3 +141,102 @@ class TelegramSlavaTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("160 руб.", caption)
         self.assertNotIn("PRIVATE", str(report))
         self.assertFalse(report["reward_verified"])
+
+    async def test_only_matching_credit_verifies_tutorial_money(self):
+        for delta in (0, 17001, 17000):
+            report, caption = await self.report_for_exit({
+                "tutorial_gift": dict(stage="notified", rubles=17000, xp=6),
+                "tutorial_work": dict(owned_case_used=True, award_rubles=17000,
+                                      award_xp=6, verified_money_delta=delta),
+            })
+            self.assertEqual(report["reward_scope"], "tutorial_money_only")
+            self.assertEqual(report["reward_verified"], delta == 17000)
+            self.assertEqual("Баланс вырос" in caption, delta == 17000)
+
+    async def test_kiosk_diagnostics_and_mine_wait(self):
+        report, caption = await self.report_for_exit({
+            "tutorial": "mine_wait_input",
+            "test_timeline": [dict(event="kiosk_hint_close_result", attempt=2, queued=True, raw="PRIVATE")]
+        })
+        self.assertIn("шкалы", caption)
+        self.assertIn("kiosk_hint_close_result", str(report))
+        self.assertNotIn("PRIVATE", str(report))
+
+    def test_arrival_means_one_waypoint_not_the_whole_drive(self):
+        status = dict(tutorial="route_moving", tutorial_task="Ехать на заправку",
+                      tutorial_trace=["Движение завершено: arrived"],
+                      route_progress=dict(path="fuel", point=25, total=77, reached=False, raw="PRIVATE"))
+        summary = main.tutorial_summary(status, True)
+        self.assertIn("В пути", summary)
+        self.assertIn("25/77", summary)
+        self.assertNotIn("Движение завершено", summary)
+        snapshot = main.slava_diagnostics(status)
+        self.assertNotIn("PRIVATE", str(snapshot))
+        self.assertEqual(snapshot["route_progress"]["point"], 25)
+        status["tutorial"] = "route_wait_fuel_task"
+        status["route_progress"].update(point=77, reached=True)
+        summary = main.tutorial_summary(status, True)
+        self.assertIn("77/77", summary)
+        self.assertIn("ждём задание", summary)
+        for stage in ("route_wait_driver", "route_wait_checkpoint", "route_failed", "route_wait_dialog",
+                      "story_hint_wait", "fuel_wait_input", "fuel_wait_receipt"):
+            self.assertNotIn("Ожидание данных", main.tutorial_summary(dict(tutorial=stage), True))
+
+    async def test_report_for_station_distinguishes_requests_and_receipts(self):
+        work = dict(fuel_requested_liters=5, fuel_canister_requested=True, canister_next_task=True,
+                    shop_repair_requested=True, repair_next_task=True, repair_hint_requested=True)
+        report, caption = await self.report_for_exit({"tutorial_work": work})
+        self.assertIn("квитанции АЗС нет", caption)
+        self.assertNotIn("Подсказка ремкомплекта закрыта", caption)
+        work.update(fuel_liters=5, fuel_cost=0, repair_hint_closed=True)
+        report, caption = await self.report_for_exit({"tutorial_work": work})
+        self.assertEqual(report["tutorial_work"], work)
+        self.assertIn("Подсказка ремкомплекта закрыта", caption)
+        self.assertNotIn("квитанции АЗС нет", caption)
+
+    async def test_canister_dialog_does_not_count_as_purchase_confirmation(self):
+        work = dict(canister_gps_seen=True, canister_dialog_seen=True, canister_price=500,
+                    canister_balance_before=200, fuel_canister_requested=True)
+        status = dict(tutorial="canister_purchase_timeout", tutorial_task="Купить канистру с бензином",
+                      tutorial_work=work)
+        report, caption = await self.report_for_exit(status, running=True)
+        self.assertEqual(report["result"], "canister_purchase_timeout")
+        self.assertEqual(report["tutorial_work"], work)
+        self.assertIn("покупка не подтверждена", caption)
+        self.assertIn("500 руб.", caption)
+        self.assertIn("200 руб.", caption)
+        self.assertNotIn("получено задание на магазин", caption)
+        for stage in ("canister_wait_gps", "canister_gps_timeout", "canister_walk_timeout",
+                      "canister_wait_purchase", "canister_response_failed"):
+            status["tutorial"] = stage
+            self.assertNotIn("Ожидание данных", main.tutorial_summary(status, True))
+
+    def test_destination_names_and_waypoint_counts(self):
+        for path, name, count in (("first_shop", "24/7", 26), ("styling", "стайлингу", 32),
+                                  ("arzamas", "звонка Славы", 33), ("mine_road", "К шахте", 50),
+                                  ("mine_park", "парковке шахты", 6), ("home_road", "К Славе", 43),
+                                  ("home_park", "парковке у Славы", 26), ("farewell", "Пешком", 12)):
+            status = dict(tutorial="route_moving", route_progress=dict(path=path, point=1, total=count))
+            summary = main.tutorial_summary(status, True)
+            self.assertIn(name, summary)
+            self.assertIn(f"1/{count}", summary)
+        for stage in ("route_wait_offer", "route_stopping", "route_skip_requested", "route_wait_transfer"):
+            self.assertNotIn("Ожидание данных", main.tutorial_summary(dict(tutorial=stage), True))
+
+    async def test_station_timeout_explains_missing_window_without_exposing_raw_data(self):
+        work = dict(canister_candidates=1, canister_distance_cm=18, canister_pickup_sent=True)
+        status = dict(tutorial="canister_dialog_timeout", tutorial_task="Купить канистру с бензином",
+                      tutorial_work=dict(work, canister_dialog_seen="PRIVATE", raw="PRIVATE"),
+                      nearby_pickups=[{"private": "PRIVATE"}])
+        report, caption = await self.report_for_exit(status, running=True)
+        self.assertEqual(report["result"], "canister_dialog_timeout")
+        self.assertEqual(report["last_stage"], "canister_dialog_timeout")
+        self.assertEqual(report["tutorial_work"], work)
+        self.assertIn("окно покупки не появилось", caption)
+        self.assertIn("18 см", caption)
+        self.assertNotIn("запрошена покупка", caption)
+        self.assertNotIn("PRIVATE", str(report))
+        self.assertIn("18 см", main.tutorial_summary(status, True))
+        for stage in ("canister_pickup_timeout", "canister_dialog_blocked", "canister_wait_contact"):
+            status["tutorial"] = stage
+            self.assertNotIn("Ожидание данных", main.tutorial_summary(status, True))
